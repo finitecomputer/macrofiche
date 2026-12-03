@@ -191,11 +191,21 @@ impl Store {
                 rec.deleted += 1;
                 continue;
             }
-            recovery::sweep_repo(&dir, &mut rec)?;
-            let git = store.engine.repo(&dir)?;
-            for (name, oid) in git.refs("refs/macrofiche/tmp/").await? {
-                git.update_refs(&[RefOp::Delete { name, old: oid }]).await?.map_err(|r| StoreError::Internal(format!("a temporary ref: {r:?}")))?;
-                rec.temp_refs += 1;
+            // One repository git cannot read (its disk, a power cut) is
+            // reported and left to answer 503, never a reason to serve no
+            // other: boot used to stop at it, every org's with it.
+            let recovered = async {
+                recovery::sweep_repo(&dir, &mut rec)?;
+                let git = store.engine.repo(&dir)?;
+                for (name, oid) in git.refs("refs/macrofiche/tmp/").await? {
+                    git.update_refs(&[RefOp::Delete { name, old: oid }]).await?.map_err(|r| StoreError::Internal(format!("a temporary ref: {r:?}")))?;
+                    rec.temp_refs += 1;
+                }
+                Ok::<_, StoreError>(())
+            }
+            .await;
+            if let Err(e) = recovered {
+                rec.unreadable.push(format!("{}/{}: {e}", m.org, m.repo_id));
             }
         }
         Ok((store, rec))

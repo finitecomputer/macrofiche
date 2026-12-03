@@ -10,7 +10,7 @@ use macrofiche_git::jail::Settings;
 use macrofiche_git::{Oid, RunOpts};
 use macrofiche_pack::{FileOp, Metadata, Op};
 use macrofiche_store::repo::{CommitOutcome, CreateOutcome, MergeKind, MergeOutcome, MergeRequest, PackChange, PackFile, RestoreOutcome, Strategy};
-use macrofiche_store::{Deleted, RepoHandle, RepoMeta, Store};
+use macrofiche_store::{Deleted, RepoHandle, RepoMeta, Store, StoreError};
 
 async fn store() -> (Arc<Store>, PathBuf) {
     let root = macrofiche_testkit::scratch("store");
@@ -296,6 +296,33 @@ async fn a_pack_that_changes_nothing_is_refused() {
     let c4 = commit(&r, &root, "main", &[F::Up("g", b"g2")], t0 + 12).await;
     assert_eq!(r.commit_info(c4).await.unwrap().parents, vec![q.new]);
     assert!(r.git.fsck().await.unwrap().ok);
+}
+
+// Goal: one repository git cannot read never stops the store opening:
+// a power cut after a create could leave its HEAD empty, and boot's sweep
+// of temporary refs failed on it ("not a git repository"), so the server
+// would not start and every org's repositories went with that one. Now
+// boot reports it and goes on: the others serve, it answers 503. Method:
+// two repositories, one's HEAD emptied, the store opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_repository_does_not_stop_boot() {
+    let (s, root) = store().await;
+    for name in ["broken", "fine"] {
+        s.create_repo("o", name, "main", 1).await.unwrap();
+        let r = s.repo("o", name).await.unwrap();
+        commit(&r, &root, "main", &[F::Up("a", name.as_bytes())], 1_790_000_000).await;
+    }
+    let broken = s.repo("o", "broken").await.unwrap().dir.clone();
+    drop(s);
+    std::fs::write(broken.join("HEAD"), b"").unwrap();
+    let (s, rec) = Store::open(root.join("state"), Settings::linux(macrofiche_testkit::git_prefix())).await.expect("the store opens");
+    assert_eq!(rec.unreadable.len(), 1, "{rec:?}");
+    assert!(rec.unreadable[0].contains(broken.file_name().unwrap().to_str().unwrap().trim_end_matches(".git")), "{rec:?}");
+    let fine = s.repo("o", "fine").await.unwrap();
+    let tip = fine.branch("main", false).await.unwrap().expect("fine serves");
+    assert_eq!(fine.file(tip, "a").await.unwrap().map(|f| f.size), Some(4));
+    let broken = s.repo("o", "broken").await.unwrap();
+    assert!(matches!(broken.branch("main", false).await, Err(StoreError::Unavailable(_)) | Err(StoreError::Internal(_))), "the broken one answers 503 or 500, never 404");
 }
 
 // Goal: last commits are git's through merges, restores and fast-forwards,
