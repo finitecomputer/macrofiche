@@ -26,6 +26,9 @@ pub const AGE_MAX: Duration = Duration::from_secs(600);
 pub const REQUESTS_MAX: u64 = 100_000;
 /// A header's bytes: an object name and its answer.
 const HEADER_BYTES_MAX: usize = 8192;
+/// An object name's bytes: room for `<commit>:<path>` at the longest path
+/// the API takes (4096 bytes), and for `<name> missing` within a header.
+const NAME_BYTES_MAX: usize = 4096 + 128;
 /// The limits a long-lived reader runs under: its CPU over its whole life.
 const LIMITS: Limits = Limits { cpu_s: 1800, ..Limits::OPERATION };
 const OP: &str = "cat-file";
@@ -69,7 +72,7 @@ impl CatFile {
 
     async fn ask(&mut self, verb: &str, name: &str) -> Result<CatHeader, GitError> {
         assert_eq!(self.pending, 0, "an answer is read whole before the next question");
-        if name.is_empty() || name.contains('\0') || name.len() > HEADER_BYTES_MAX / 2 {
+        if name.is_empty() || name.contains('\0') || name.len() > NAME_BYTES_MAX {
             return Err(GitError::Protocol { op: OP, detail: "an object name that is empty, too long, or holds NUL".into() });
         }
         self.requests += 1;
