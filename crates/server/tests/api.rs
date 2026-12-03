@@ -447,6 +447,24 @@ fn a_repositorys_webhook_is_registered() {
     assert_eq!(del("http://127.0.0.1:9/hook").status, 404, "deleted once");
 }
 
+// Goal: over HTTP, a pack that would drop a path it does not name is the
+// 400 `path_conflict` problem with nothing moved, and the same change
+// made by deleting what is there lands, deletes listed after the upsert.
+// Method: a file written over a directory, then the right way.
+#[test]
+fn a_pack_that_would_drop_an_unnamed_path_is_refused() {
+    let fx = Fx::start("api-path-conflict");
+    let repo = fx.create_repo("paths--paul");
+    let c1 = fx.commit_at_head(&repo, &[up("posts/1.md", b"one\n"), up("posts/2.md", b"two\n")]);
+    let a = fx.commit(&repo, Some(&c1), &[up("posts", b"a file\n")]);
+    assert_eq!((a.status, a.json()["code"].as_str()), (400, Some("path_conflict")), "{a}");
+    assert!(a.json()["detail"].as_str().unwrap().contains("posts/1.md"), "{a}");
+    assert_eq!(fx.head(&repo, "main").as_deref(), Some(c1.as_str()), "nothing moved");
+    let c2 = fx.commit_at_head(&repo, &[up("posts", b"a file\n"), Change::Delete { path: "posts/1.md" }, Change::Delete { path: "posts/2.md" }]);
+    assert_eq!(fx.list(&repo, &c2, 100).into_iter().map(|e| e.0).collect::<Vec<_>>(), ["posts"]);
+    assert_eq!(fx.read(&repo, "posts", "main").as_deref(), Some(&b"a file\n"[..]));
+}
+
 // Goal: a file at a path as long as the API takes (4096 bytes) reads back.
 // A read asks git's `cat-file` for `<commit>:<path>`, 41 bytes more than
 // the path, and the reader refused a name past 4096 bytes: such a file

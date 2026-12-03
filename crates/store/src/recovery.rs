@@ -32,6 +32,17 @@ fn is_temp_name(name: &str) -> bool {
     name.starts_with("tmp_obj_") || name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") || name.starts_with("tmp_rev_") || name.starts_with("tmp_mtimes_") || name.starts_with(".tmp-")
 }
 
+/// `r`, a leftover already gone counted as cleared: a killed server's git
+/// may still be finishing its last call (a rename of its temporary pack,
+/// a lock removed) while boot sweeps. Answers whether this call removed it.
+pub fn removed(r: std::io::Result<()>) -> std::io::Result<bool> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Clears one repository's leftovers; answers how many of each. The
 /// caller deletes the temporary refs (they may be packed: git does it).
 pub fn sweep_repo(dir: &Path, r: &mut Recovery) -> std::io::Result<()> {
@@ -52,13 +63,16 @@ pub fn sweep_repo(dir: &Path, r: &mut Recovery) -> std::io::Result<()> {
             }
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            let ft = e.file_type()?;
+            let ft = match e.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if ft.is_dir() {
                 if name.starts_with("incoming-") && d.ends_with("objects") {
-                    std::fs::remove_dir_all(&path)?;
-                    r.quarantines += 1;
+                    r.quarantines += usize::from(removed(std::fs::remove_dir_all(&path))?);
                 } else if d == dir.join("macrofiche") && name == "tmp" {
-                    std::fs::remove_dir_all(&path)?;
+                    removed(std::fs::remove_dir_all(&path))?;
                     std::fs::create_dir_all(&path)?;
                 } else {
                     stack.push(path);
@@ -66,14 +80,11 @@ pub fn sweep_repo(dir: &Path, r: &mut Recovery) -> std::io::Result<()> {
                 continue;
             }
             if name.ends_with(".lock") || (d == *dir && name == "gc.pid") {
-                std::fs::remove_file(&path)?;
-                r.locks += 1;
+                r.locks += usize::from(removed(std::fs::remove_file(&path))?);
             } else if is_temp_name(&name) {
-                std::fs::remove_file(&path)?;
-                r.temp_files += 1;
+                r.temp_files += usize::from(removed(std::fs::remove_file(&path))?);
             } else if d == *dir && name.starts_with("fast_import_crash_") {
-                std::fs::remove_file(&path)?;
-                r.crash_reports += 1;
+                r.crash_reports += usize::from(removed(std::fs::remove_file(&path))?);
             }
         }
     }
@@ -84,6 +95,41 @@ pub fn sweep_repo(dir: &Path, r: &mut Recovery) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Goal: a leftover that goes while boot clears it is no error. A
+    // killed server's git may still be finishing its last call (renaming
+    // its temporary pack, removing its lock) when the next boot sweeps:
+    // the sweep listed a file, git took it, and the removal's ENOENT
+    // stopped boot ("the store's disk: No such file or directory"), the
+    // crash test's flake. Method: thousands of leftovers, half taken by
+    // another thread while the sweep runs, some rounds over.
+    #[test]
+    fn a_leftover_gone_meanwhile_is_no_error() {
+        for round in 0..8 {
+            let d = std::env::temp_dir().join(format!("mf-recovery-race-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let pack = d.join("objects/pack");
+            std::fs::create_dir_all(&pack).unwrap();
+            let names: Vec<std::path::PathBuf> = (0..4000).map(|i| pack.join(format!("tmp_pack_{i}"))).collect();
+            for n in &names {
+                std::fs::write(n, b"x").unwrap();
+            }
+            let taker = {
+                let names = names.clone();
+                std::thread::spawn(move || {
+                    for n in names.iter().rev().step_by(2) {
+                        let _ = std::fs::remove_file(n);
+                    }
+                })
+            };
+            let mut r = Recovery::default();
+            let swept = sweep_repo(&d, &mut r);
+            taker.join().unwrap();
+            assert!(swept.is_ok(), "round {round}: {swept:?}");
+            assert!(std::fs::read_dir(&pack).unwrap().next().is_none(), "every leftover went");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
 
     // Goal: what a killed writer leaves is cleared, and nothing else.
     // Method: a directory shaped like a repository, with each leftover and
