@@ -215,48 +215,54 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 // Goal: a gzipped request is inflated as it arrives, never held whole: a
-// reader's 250 KiB body of compressed zeros inflates to 255 MiB, and the
-// server read each such body whole (64 MiB at most) and inflated it whole
-// (256 MiB at most) before git saw a byte, so eight at once took 2 GiB of
-// a box's memory, and a few dozen any box's. A gzipped request still means
-// what it says. Method: a protocol v2 `ls-refs` sent plain and gzipped
-// (the same answer); then eight such bodies of zeros at once, the
-// server's memory sampled meanwhile.
+// 130 KiB body of compressed zeros inflates to 128 MiB, and the server
+// read each such body whole (64 MiB at most) and inflated it whole (256
+// MiB at most) before git or the spool saw a byte, so six at once took
+// most of a GiB, and a few dozen any box's memory. A gzipped request
+// still means what it says. Method: six gzipped pushes of zeros at once
+// (a push's body is always read to its end, into the spool, before git
+// runs), the server's memory sampled meanwhile; then a protocol v2
+// `ls-refs` fetch sent plain and gzipped, the same answer.
 #[test]
 fn a_gzipped_request_is_inflated_as_it_arrives() {
     let fx = Fx::start("smart-gzip");
     let repo = fx.create_repo("gzip--paul");
     fx.commit_at_head(&repo, &[up("a", b"a")]);
-    let auth = format!("Bearer {}", fx.token(&repo, &["git:read"]));
-    let path = format!("/{repo}.git/git-upload-pack");
+    let post = |op: &str, scope: &str, body: &[u8], gzipped: bool, v2: bool| {
+        let auth = format!("Bearer {}", fx.token(&repo, &[scope]));
+        let ct = format!("application/x-{op}-request");
+        let mut h = vec![("authorization", auth.as_str()), ("content-type", ct.as_str())];
+        if gzipped {
+            h.push(("content-encoding", "gzip"));
+        }
+        if v2 {
+            h.push(("git-protocol", "version=2"));
+        }
+        fx.raw("POST", &format!("/{repo}.git/{op}"), &h, Send::Bytes(body))
+    };
+
+    let zeros = gzip(&vec![0u8; 128 << 20]);
+    assert!(zeros.len() < 256 << 10);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = macrofiche_testkit::sample_memory(fx.m.pid, stop.clone());
+    let statuses: Vec<u16> = std::thread::scope(|s| {
+        let pushes: Vec<_> = (0..6).map(|_| s.spawn(|| post("git-receive-pack", "git:write", &zeros, true, false).status)).collect();
+        pushes.into_iter().map(|p| p.join().unwrap()).collect()
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (own, _) = sampler.join().unwrap();
+    assert!(own > 0, "the sampler read macrofiche's memory");
+    assert!(own < 128 << 10, "six gzipped pushes of zeros took macrofiche to {} MiB (answers {statuses:?})", own >> 10);
+    assert!(fx.head(&repo, "main").is_some(), "and it serves on");
+
     let mut ls = pkt(b"command=ls-refs\n");
     ls.extend_from_slice(b"0001");
     ls.extend_from_slice(&pkt(b"symrefs\n"));
     ls.extend_from_slice(b"0000");
-    let ask = |body: &[u8], gzipped: bool| {
-        let mut h = vec![("authorization", auth.as_str()), ("content-type", "application/x-git-upload-pack-request"), ("git-protocol", "version=2")];
-        if gzipped {
-            h.push(("content-encoding", "gzip"));
-        }
-        fx.raw("POST", &path, &h, Send::Bytes(body))
-    };
-    let plain = ask(&ls, false);
+    let plain = post("git-upload-pack", "git:read", &ls, false, true);
     assert_eq!(plain.status, 200);
     assert!(plain.text().contains("refs/heads/main"), "{}", plain.text());
-    assert_eq!(ask(&gzip(&ls), true).body, plain.body, "gzipped, the same answer");
-    assert_eq!(ask(b"not gzip", true).status, 200, "the answer streams; git sees a body that ends");
-
-    let zeros = gzip(&vec![0u8; 255 << 20]);
-    assert!(zeros.len() < 512 << 10);
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = macrofiche_testkit::sample_memory(fx.m.pid, stop.clone());
-    std::thread::scope(|s| {
-        for _ in 0..8 {
-            s.spawn(|| ask(&zeros, true));
-        }
-    });
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let (own, _) = sampler.join().unwrap();
-    assert!(own < 256 << 10, "eight gzipped bodies of zeros took macrofiche to {} MiB", own >> 10);
-    assert!(fx.head(&repo, "main").is_some(), "and it serves on");
+    assert_eq!(post("git-upload-pack", "git:read", &gzip(&ls), true, true).body, plain.body, "gzipped, the same answer");
+    let bad = post("git-receive-pack", "git:write", b"not gzip", true, false);
+    assert_eq!((bad.status, bad.json()["code"].as_str()), (400, Some("invalid_gzip")), "a push's body is checked before git runs");
 }

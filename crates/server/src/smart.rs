@@ -216,7 +216,9 @@ async fn pump<W: tokio::io::AsyncWrite + Unpin>(mut body: Incoming, gzip: bool, 
     use std::io::Write as _;
     let too_large = |what: &str| Problem::new(413, "payload_too_large", format!("{what} of at most {max} bytes"));
     let bad_gzip = |e: std::io::Error| Problem::bad_request("invalid_gzip", e.to_string());
-    let deadline = Instant::now() + body_deadline(max);
+    // a gzipped body's deadline is its compressed bound's, as when it was
+    // read whole
+    let deadline = Instant::now() + body_deadline(if gzip { GZIP_BYTES_MAX as u64 } else { max });
     let mut inflate = gzip.then(|| flate2::write::GzDecoder::new(Vec::new()));
     let (mut read, mut written, mut ended) = (0u64, 0u64, false);
     // Bounded by `max` (and GZIP_BYTES_MAX) and the deadline.
