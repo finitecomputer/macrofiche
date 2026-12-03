@@ -446,3 +446,25 @@ fn a_repositorys_webhook_is_registered() {
     assert_eq!(del("http://127.0.0.1:9/hook").status, 200);
     assert_eq!(del("http://127.0.0.1:9/hook").status, 404, "deleted once");
 }
+
+// Goal: a file at a path as long as the API takes (4096 bytes) reads back.
+// A read asks git's `cat-file` for `<commit>:<path>`, 41 bytes more than
+// the path, and the reader refused a name past 4096 bytes: such a file
+// committed (201) and listed, and every read of it was a 500. Method:
+// files at paths of 4055, 4056 and 4096 bytes, committed and read.
+#[test]
+fn a_file_at_the_longest_path_reads_back() {
+    let fx = Fx::start("api-long-path");
+    let repo = fx.create_repo("long--path");
+    let paths: Vec<String> = [4055, 4056, 4096].iter().map(|n| format!("d/{}", "p".repeat(n - 2))).collect();
+    let changes: Vec<Change<'_>> = paths.iter().map(|p| up(p, p.as_bytes())).collect();
+    fx.commit_at_head(&repo, &changes);
+    for p in &paths {
+        let a = fx.file(&repo, p, "main");
+        assert_eq!((a.status, a.body.len()), (200, p.len()), "a path of {} bytes: {a}", p.len());
+        let h = fx.call("HEAD", &format!("{}?path={}&ref=main", Fx::repo_path(&repo, "file"), enc(p)), &repo, &["git:read"], None);
+        assert_eq!(h.status, 200, "HEAD of a path of {} bytes", p.len());
+    }
+    let too_long = format!("d/{}", "p".repeat(4095));
+    assert_eq!(fx.file(&repo, &too_long, "main").status, 400, "past the bound, still a 400");
+}
