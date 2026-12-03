@@ -18,7 +18,7 @@ use macrofiche_contract::limits::{
     BLOB_BYTES_MAX, CHUNK_DECODED_BYTES_MAX, CONTENT_ID_BYTES_MAX, MESSAGE_BYTES_MAX, PACK_DECODED_BYTES_MAX, PACK_FILES_MAX, PACK_LINE_BYTES_MAX, PACK_METADATA_BYTES_MAX,
 };
 use macrofiche_contract::names::{self, Expected};
-use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
@@ -220,60 +220,139 @@ impl<'de> Deserialize<'de> for MetaField {
     }
 }
 
-/// A pack's first line, read straight into its metadata (never a JSON
-/// tree of the whole line, which for a 16 MiB line of empty objects held
-/// 2 GiB): `None` when it is no object or names no `metadata` object.
-/// Other members are read past unheld; a `metadata` named twice is the
-/// last, as a JSON object reads.
-struct FirstLine(Option<Box<RawMeta>>);
+/// Any JSON value, checked as `serde_json::Value` checks it (UTF-8,
+/// escapes, numbers in range, nesting within serde_json's limit) and
+/// held nowhere. `IgnoredAny` skips without those checks.
+struct Valid;
 
-impl<'de> Deserialize<'de> for FirstLine {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<FirstLine, D::Error> {
-        struct Line;
-        impl<'de> Visitor<'de> for Line {
-            type Value = FirstLine;
+impl<'de> Deserialize<'de> for Valid {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Valid, D::Error> {
+        d.deserialize_any(ValidVisitor)
+    }
+}
+
+struct ValidVisitor;
+
+impl<'de> Visitor<'de> for ValidVisitor {
+    type Value = Valid;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Valid, A::Error> {
+        // Bounded by the line: each pass takes one member.
+        while map.next_key::<Valid>()?.is_some() {
+            map.next_value::<Valid>()?;
+        }
+        Ok(Valid)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Valid, A::Error> {
+        while seq.next_element::<Valid>()?.is_some() {}
+        Ok(Valid)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Valid, E> {
+        Ok(Valid)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Valid, E> {
+        Ok(Valid)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Valid, E> {
+        Ok(Valid)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Valid, E> {
+        Ok(Valid)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Valid, E> {
+        Ok(Valid)
+    }
+    fn visit_unit<E>(self) -> Result<Valid, E> {
+        Ok(Valid)
+    }
+}
+
+/// A first line checked whole as `Valid`, and how many `metadata`
+/// members its object names (0 for no object).
+struct Counted(usize);
+
+impl<'de> Deserialize<'de> for Counted {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Counted, D::Error> {
+        struct Count;
+        impl<'de> Visitor<'de> for Count {
+            type Value = Counted;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
+                f.write_str("JSON")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FirstLine, A::Error> {
-                let mut meta = None;
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Counted, A::Error> {
+                let mut n = 0;
                 // Bounded by the line: each pass takes one member.
                 while let Some(k) = map.next_key::<Cow<'de, str>>()? {
-                    if k == "metadata" {
-                        meta = match map.next_value::<MetaField>()? {
-                            MetaField::Object(m) => Some(m),
-                            MetaField::Other => None,
-                        };
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
+                    n += usize::from(k == "metadata");
+                    map.next_value::<Valid>()?;
                 }
-                Ok(FirstLine(meta))
+                Ok(Counted(n))
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FirstLine, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(FirstLine(None))
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Counted, A::Error> {
+                ValidVisitor.visit_seq(seq).map(|_| Counted(0))
             }
-            fn visit_bool<E>(self, _: bool) -> Result<FirstLine, E> {
-                Ok(FirstLine(None))
+            fn visit_bool<E>(self, _: bool) -> Result<Counted, E> {
+                Ok(Counted(0))
             }
-            fn visit_i64<E>(self, _: i64) -> Result<FirstLine, E> {
-                Ok(FirstLine(None))
+            fn visit_i64<E>(self, _: i64) -> Result<Counted, E> {
+                Ok(Counted(0))
             }
-            fn visit_u64<E>(self, _: u64) -> Result<FirstLine, E> {
-                Ok(FirstLine(None))
+            fn visit_u64<E>(self, _: u64) -> Result<Counted, E> {
+                Ok(Counted(0))
             }
-            fn visit_f64<E>(self, _: f64) -> Result<FirstLine, E> {
-                Ok(FirstLine(None))
+            fn visit_f64<E>(self, _: f64) -> Result<Counted, E> {
+                Ok(Counted(0))
             }
-            fn visit_str<E>(self, _: &str) -> Result<FirstLine, E> {
-                Ok(FirstLine(None))
+            fn visit_str<E>(self, _: &str) -> Result<Counted, E> {
+                Ok(Counted(0))
             }
-            fn visit_unit<E>(self) -> Result<FirstLine, E> {
-                Ok(FirstLine(None))
+            fn visit_unit<E>(self) -> Result<Counted, E> {
+                Ok(Counted(0))
             }
         }
-        d.deserialize_any(Line)
+        d.deserialize_any(Count)
+    }
+}
+
+/// A pack's first line, read straight into its metadata (never a JSON
+/// tree of the whole line, which for a 16 MiB line of empty objects held
+/// 2 GiB): the `last`th `metadata` member (the one a JSON object keeps
+/// when a name repeats), every other member read past unheld; `None`
+/// when that member is no object.
+struct FirstLine {
+    last: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for FirstLine {
+    type Value = Option<Box<RawMeta>>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FirstLine {
+    type Value = Option<Box<RawMeta>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut seen, mut meta) = (0, None);
+        // Bounded by the line: each pass takes one member.
+        while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+            if k == "metadata" {
+                seen += 1;
+                if seen == self.last {
+                    if let MetaField::Object(m) = map.next_value::<MetaField>()? {
+                        meta = Some(m);
+                    }
+                    continue;
+                }
+            }
+            map.next_value::<IgnoredAny>()?;
+        }
+        Ok(meta)
     }
 }
 
@@ -448,10 +527,15 @@ impl Parser {
             return Ok(None);
         }
         if self.files.is_none() {
-            // JSON at all (read past, nothing held), then its metadata
-            serde_json::from_slice::<IgnoredAny>(line).map_err(|_| PackError::Empty)?;
-            let first: FirstLine = serde_json::from_slice(line).map_err(|e| invalid(format!("metadata: {e}")))?;
-            let Some(raw) = first.0 else { return Err(PackError::FirstNotMetadata) };
+            // JSON as a Value would take it, nothing held; then the last
+            // `metadata` member read into its fields
+            let Counted(n) = serde_json::from_slice(line).map_err(|_| PackError::Empty)?;
+            if n == 0 {
+                return Err(PackError::FirstNotMetadata);
+            }
+            let mut de = serde_json::Deserializer::from_slice(line);
+            let raw = FirstLine { last: n }.deserialize(&mut de).and_then(|m| de.end().map(|()| m)).map_err(|e| invalid(format!("metadata: {e}")))?;
+            let Some(raw) = raw else { return Err(PackError::FirstNotMetadata) };
             let meta = check_metadata(*raw)?;
             for (i, f) in meta.files.iter().enumerate() {
                 if let Op::Upsert { content_id, .. } = &f.op {
@@ -606,6 +690,45 @@ mod tests {
         assert!(matches!(err(&format!("{}\n", json!({"metadata": {"target_branch": "a..b"}}))), PackError::Invalid(_)));
         assert!(matches!(err(&format!("{}\n", json!({"metadata": {"target_branch": "main", "expected_target_sha": "main"}}))), PackError::Invalid(_)));
         assert!(matches!(err(&format!("{}\n{}\n", meta(json!([up("a", "c0")])), json!({"blob_chunk": {"content_id": "c0", "data": "!!", "eof": true}}))), PackError::Invalid(m) if m.contains("base64")));
+    }
+
+    // Goal: the first line is read as before it was read into its fields
+    // instead of a JSON tree: the same refusal for what is no JSON (bad
+    // UTF-8, a lone surrogate, a number out of range, nesting too deep,
+    // even in a member nobody reads), the last `metadata` when it is named
+    // twice, and no metadata for one that is no object. Method: each such
+    // line, against the tree's reading (the last `metadata` object of a
+    // `Value`, written again alone, then parsed).
+    #[test]
+    fn the_first_line_reads_as_a_json_tree_would() {
+        let tree = |line: &[u8]| -> Result<Vec<Event>, PackError> {
+            let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| PackError::Empty)?;
+            let Some(m) = v.get("metadata").filter(|m| m.is_object()) else { return Err(PackError::FirstNotMetadata) };
+            let mut p = Parser::new();
+            p.push(format!("{}\n", json!({ "metadata": m })).as_bytes())
+        };
+        let deep = format!("{{\"metadata\":{{\"target_branch\":\"main\"}},\"x\":{}{}}}", "[".repeat(200), "]".repeat(200));
+        let lines: Vec<Vec<u8>> = vec![
+            br#"{"metadata":{"target_branch":7},"metadata":{"target_branch":"main"}}"#.to_vec(),
+            br#"{"metadata":{"target_branch":"main"},"metadata":null}"#.to_vec(),
+            br#"{"metadata":{"target_branch":"main"},"metadata":[1]}"#.to_vec(),
+            br#"{"metadata":{"target_branch":"main"},"extra":1e999}"#.to_vec(),
+            br#"{"metadata":{"target_branch":"main"},"extra":"\ud800"}"#.to_vec(),
+            b"{\"metadata\":{\"target_branch\":\"main\"},\"x\":\"\xff\"}".to_vec(),
+            deep.into_bytes(),
+            br#"{"meta\u0064ata":{"target_branch":"main","files":null}}"#.to_vec(),
+            br#"{"metadata":{"target_branch":"main","files":[{"path":"a","operation":"delete"}],"unknown":{"deep":[1,2]}}}"#.to_vec(),
+            br#"[{"metadata":{"target_branch":"main"}}]"#.to_vec(),
+            br#""metadata""#.to_vec(),
+            b"null".to_vec(),
+            br#"{"metadata":{"target_branch":"main"}} trailing"#.to_vec(),
+        ];
+        for line in lines {
+            let mut p = Parser::new();
+            let mut with_newline = line.clone();
+            with_newline.push(b'\n');
+            assert_eq!(p.push(&with_newline), tree(&line), "{}", String::from_utf8_lossy(&line));
+        }
     }
 
     // Goal: a line past its bound is refused before it is held whole, and
