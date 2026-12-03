@@ -147,15 +147,12 @@ impl Store {
             if d.exists() {
                 for e in std::fs::read_dir(&d)? {
                     let p = e?.path();
-                    if p.is_dir() {
-                        std::fs::remove_dir_all(&p)?;
-                    } else {
-                        std::fs::remove_file(&p)?;
-                    }
+                    // gone already is cleared (recovery::removed)
+                    let cleared = recovery::removed(if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) })?;
                     if d == layout.tmp() {
-                        rec.half_made += 1;
+                        rec.half_made += usize::from(cleared);
                     } else {
-                        rec.spools += 1;
+                        rec.spools += usize::from(cleared);
                     }
                 }
             }

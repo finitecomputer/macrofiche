@@ -206,6 +206,46 @@ fn a_push_on_a_stale_ref_is_refused_by_the_server() {
     assert_eq!(fx.raw("POST", &format!("/{repo}.git/git-receive-pack"), &[("authorization", &auth), ("content-type", "text/plain")], Send::Bytes(b"0000")).status, 415);
 }
 
+// Goal: a pushed commit's dates are its pusher's, and none takes the
+// server down: a commit dated past the year 9999 (git's fsck takes it)
+// made `GET file` print its `Last-Modified` by slicing a year it took for
+// four digits, a panic that aborts the whole server (`panic = "abort"`),
+// every org's requests with it. Now both date forms clamp to their last
+// second, and the server answers on. Method: the real client pushes such
+// a commit; the file, its history and the branch are read over REST.
+#[test]
+fn a_commit_dated_past_9999_is_served() {
+    let fx = Fx::start("smart-far-date");
+    let repo = fx.create_repo("far--date");
+    fx.commit_at_head(&repo, &[up("a.txt", b"alpha\n")]);
+    let home = macrofiche_testkit::scratch("smart-far-date-home");
+    let url = remote(&fx, &repo, &["git:read", "git:write"]);
+    ok(&git(&home, &home, &["clone", "--quiet", &url, "w"]));
+    let w = home.join("w");
+    std::fs::write(w.join("b.txt"), b"from far ahead\n").unwrap();
+    ok(&git(&w, &home, &["add", "-A"]));
+    // 253402300800 is 10000-01-01T00:00:00Z
+    let far = "@253402300800 +0000";
+    let mut commit = Command::new(CLIENT);
+    commit.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C");
+    for (k, v) in [("GIT_AUTHOR_NAME", "agent"), ("GIT_AUTHOR_EMAIL", "agent@computer.fragment"), ("GIT_COMMITTER_NAME", "agent"), ("GIT_COMMITTER_EMAIL", "agent@computer.fragment"), ("GIT_AUTHOR_DATE", far), ("GIT_COMMITTER_DATE", far)] {
+        commit.env(k, v);
+    }
+    ok(&commit.current_dir(&w).args(["commit", "--quiet", "-m", "far"]).output().unwrap());
+    let pushed = ok(&git(&w, &home, &["rev-parse", "HEAD"]));
+    assert!(ok(&git(&w, &home, &["cat-file", "-p", "HEAD"])).contains("committer agent <agent@computer.fragment> 253402300800 +0000"));
+    ok(&git(&w, &home, &["push", "--quiet", "origin", "main"]));
+    let f = fx.file(&repo, "b.txt", "main");
+    assert_eq!((f.status, f.body.as_slice()), (200, &b"from far ahead\n"[..]), "{f}");
+    assert_eq!(f.header("last-modified"), Some("Fri, 31 Dec 9999 23:59:59 GMT"));
+    let h = fx.history(&repo, "main", 1);
+    assert_eq!((h[0]["sha"].as_str(), h[0]["date"].as_str()), (Some(pushed.as_str()), Some("9999-12-31T23:59:59Z")));
+    let l = fx.get(&repo, "files/metadata", "ref=main");
+    assert_eq!(l.status, 200, "{l}");
+    assert_eq!(l.json()["commits"][&pushed]["date"].as_str(), Some("9999-12-31T23:59:59Z"));
+    assert_eq!(fx.head(&repo, "main").as_deref(), Some(pushed.as_str()), "the server still answers");
+}
+
 // Goal: a push that turns a ref directory into a ref lands and is
 // answered as landed: git deletes `refs/heads/a/b/c` (and its emptied
 // directories) before it makes `refs/heads/a`, and syncing what the moves

@@ -105,7 +105,10 @@ pub struct DiffEntry {
     pub new: Oid,
     /// `A`, `D`, `M`, or `T`.
     pub status: u8,
+    /// As stored; a path that is not UTF-8 (only a push can write one) is
+    /// read lossily, and `lossy` says so: no name the API takes is it.
     pub path: String,
+    pub lossy: bool,
 }
 
 /// `:<old mode> <new mode> <old> <new> <status> NUL <path> NUL`, at most
@@ -139,6 +142,7 @@ pub fn diff_tree(out: &[u8], max: usize) -> Result<Vec<DiffEntry>, ParseError> {
             new: parse_oid(no)?,
             status,
             path: String::from_utf8_lossy(path).into_owned(),
+            lossy: std::str::from_utf8(path).is_err(),
         });
     }
     Ok(entries)
@@ -317,6 +321,9 @@ mod tests {
         assert_eq!(d.len(), 2);
         assert_eq!((d[0].status, d[0].path.as_str(), d[0].new.to_string()), (b'A', "f.txt", B1.to_string()));
         assert_eq!((d[1].status, d[1].old_mode), (b'D', mode::FILE));
+        assert!(!d[0].lossy);
+        let raw = diff_tree(format!(":100644 000000 {E} {z} D\x00d/").as_bytes().iter().chain(b"\xff\x00").copied().collect::<Vec<u8>>().as_slice(), 10).unwrap();
+        assert_eq!((raw[0].path.as_str(), raw[0].lossy), ("d/\u{fffd}", true), "a path that is not UTF-8");
         assert!(diff_tree(format!(":000000 100644 {z} {B1} R100\x00a\x00b\x00").as_bytes(), 10).is_err(), "renames are off");
         assert!(diff_tree(format!(":000000 100644 {z} {B1} A\x00").as_bytes(), 10).is_err(), "no path");
         assert!(diff_tree(out.as_bytes(), 1).is_err(), "more than max");
