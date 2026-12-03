@@ -499,6 +499,14 @@ Fragment accepts 200 or 201, and reads `result.success == true` and
   none. Its tree is the old tree plus the upserts, minus the deletes.
 - Deleting an absent path does nothing (fake `304-315`); a pack of
   nothing else changes nothing, and is the 412 above.
+- A pack changes only the paths it names. git cannot hold a file and a
+  directory of one name (the fake's flat map can), so macrofiche refuses
+  with 400 `path_conflict` (a problem body), nothing written, a pack
+  that writes a file where a directory is, a file under a file, both
+  `q` and `q/r`, or deletes a directory, unless it also deletes what
+  is there. Its deletes apply before its upserts, whatever their order.
+  Fragment's clients never send such a pack from a folder (a folder
+  can't hold both); the cell's writes could.
 - The commit's time is the server's clock.
 - The branch move is announced by webhook after the answer (section 6).
 - An empty change list never comes from fragment. It changes nothing:

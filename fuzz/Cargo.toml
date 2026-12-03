@@ -1,0 +1,83 @@
+# libFuzzer harnesses for the parsers macrofiche runs on what arrives
+# from the network or the disk (`cargo fuzz`, nightly): the commit pack,
+# query strings and names, cursors, tokens, smart-HTTP paths and
+# credentials, git's plumbing output, the last-commit records, and times.
+# A workspace of its own, so the service's pins and profile stay as they
+# are. `cargo +nightly fuzz run <target>`; README.md here says more.
+[package]
+name = "macrofiche-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+base64 = "=0.22.1"
+serde_json = "=1.0.151"
+ring = "=0.17.14"
+macrofiche-auth = { path = "../crates/auth" }
+macrofiche-contract = { path = "../crates/contract" }
+macrofiche-git = { path = "../crates/git" }
+macrofiche-pack = { path = "../crates/pack" }
+macrofiche-store = { path = "../crates/store" }
+macrofiche = { path = "../crates/server" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "time"
+path = "fuzz_targets/time.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_output"
+path = "fuzz_targets/git_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record"
+path = "fuzz_targets/record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smart"
+path = "fuzz_targets/smart.rs"
+test = false
+doc = false
+bench = false

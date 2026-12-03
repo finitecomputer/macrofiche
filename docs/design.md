@@ -211,7 +211,10 @@ a policy choice rather than the service's behaviour.
    (target branch, expected sha, author, files, paths, modes,
    duplicates, content ids), and hands each decoded chunk (at most 4 MiB)
    to the spool of its `content_id`. Chunks may interleave. Nothing
-   whole is ever held: one line and one decoded chunk at a time.
+   whole is ever held: one line and one decoded chunk at a time. The
+   metadata line is read straight into its fields, never a JSON tree
+   of the line, and at most 20,001 of its files are held (a 16 MiB
+   line of empty entries held 2 GiB as a tree; now 21 MiB).
 2. At the end of the body every upsert must have its `eof`; a chunk for
    an unknown id or a delete is refused; the refusals are the service's
    (400, 413) in the service's body.
@@ -227,7 +230,12 @@ a policy choice rather than the service's behaviour.
    commit` (contract 5.8). No record is written, nothing moves, nothing
    is announced; the unreferenced commit is maintenance's to prune.
 5. `diff-tree` between the tip and the new commit gives the changed
-   paths; the last-commit record is written and fsynced.
+   paths. A path it removed that the pack does not delete (a file and a
+   directory of one name: fast-import replaces silently) is 400
+   `path_conflict`, the temporary ref deleted; so is a pack writing both
+   `q` and `q/r`, refused before fast-import, which also gets the
+   pack's deletes before its upserts. Then the last-commit record is
+   written and fsynced.
 6. One `update-ref --stdin` transaction: `update refs/heads/<b> <new>
    <tip>` (or `create`), `delete` of the temporary ref. git's ref
    transaction is the compare-and-swap; it fsyncs the ref.
