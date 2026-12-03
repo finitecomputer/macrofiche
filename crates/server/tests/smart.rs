@@ -205,3 +205,58 @@ fn a_push_on_a_stale_ref_is_refused_by_the_server() {
     assert_eq!(fx.head(&repo, "main").as_deref(), Some(c1.as_str()));
     assert_eq!(fx.raw("POST", &format!("/{repo}.git/git-receive-pack"), &[("authorization", &auth), ("content-type", "text/plain")], Send::Bytes(b"0000")).status, 415);
 }
+
+/// `bytes` gzipped, as git's client gzips a request.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+// Goal: a gzipped request is inflated as it arrives, never held whole: a
+// reader's 250 KiB body of compressed zeros inflates to 255 MiB, and the
+// server read each such body whole (64 MiB at most) and inflated it whole
+// (256 MiB at most) before git saw a byte, so eight at once took 2 GiB of
+// a box's memory, and a few dozen any box's. A gzipped request still means
+// what it says. Method: a protocol v2 `ls-refs` sent plain and gzipped
+// (the same answer); then eight such bodies of zeros at once, the
+// server's memory sampled meanwhile.
+#[test]
+fn a_gzipped_request_is_inflated_as_it_arrives() {
+    let fx = Fx::start("smart-gzip");
+    let repo = fx.create_repo("gzip--paul");
+    fx.commit_at_head(&repo, &[up("a", b"a")]);
+    let auth = format!("Bearer {}", fx.token(&repo, &["git:read"]));
+    let path = format!("/{repo}.git/git-upload-pack");
+    let mut ls = pkt(b"command=ls-refs\n");
+    ls.extend_from_slice(b"0001");
+    ls.extend_from_slice(&pkt(b"symrefs\n"));
+    ls.extend_from_slice(b"0000");
+    let ask = |body: &[u8], gzipped: bool| {
+        let mut h = vec![("authorization", auth.as_str()), ("content-type", "application/x-git-upload-pack-request"), ("git-protocol", "version=2")];
+        if gzipped {
+            h.push(("content-encoding", "gzip"));
+        }
+        fx.raw("POST", &path, &h, Send::Bytes(body))
+    };
+    let plain = ask(&ls, false);
+    assert_eq!(plain.status, 200);
+    assert!(plain.text().contains("refs/heads/main"), "{}", plain.text());
+    assert_eq!(ask(&gzip(&ls), true).body, plain.body, "gzipped, the same answer");
+    assert_eq!(ask(b"not gzip", true).status, 200, "the answer streams; git sees a body that ends");
+
+    let zeros = gzip(&vec![0u8; 255 << 20]);
+    assert!(zeros.len() < 512 << 10);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = macrofiche_testkit::sample_memory(fx.m.pid, stop.clone());
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| ask(&zeros, true));
+        }
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (own, _) = sampler.join().unwrap();
+    assert!(own < 256 << 10, "eight gzipped bodies of zeros took macrofiche to {} MiB", own >> 10);
+    assert!(fx.head(&repo, "main").is_some(), "and it serves on");
+}

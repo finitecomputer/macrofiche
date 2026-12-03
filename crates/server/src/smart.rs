@@ -13,7 +13,6 @@
 //! macrofiche's own refs and the ephemeral namespace are hidden, so a push
 //! cannot touch them (`transfer.hideRefs`).
 
-use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -191,94 +190,99 @@ async fn advertise(h: &RepoHandle, service: Service, env: Vec<(&'static str, Str
     Ok(full(&format!("application/x-git-{}-advertisement", service.name()), body))
 }
 
-/// A request's body, gunzipped when it says so, or spooled.
+/// A request's body as it arrives (gunzipped as it arrives when it says
+/// it is gzip), or a spool.
 enum Input {
-    Whole(Vec<u8>),
-    Stream(Incoming),
+    Stream { body: Incoming, gzip: bool },
     File(std::path::PathBuf),
 }
 
-async fn input(req: Request<Incoming>) -> Result<Input, Problem> {
+fn input(req: Request<Incoming>) -> Input {
     let gzip = req.headers().get("content-encoding").and_then(|v| v.to_str().ok()).is_some_and(|v| v == "gzip" || v == "x-gzip");
-    if !gzip {
-        return Ok(Input::Stream(req.into_body()));
-    }
-    let body = http_body_util::Limited::new(req.into_body(), GZIP_BYTES_MAX).collect();
-    let bytes = tokio::time::timeout(body_deadline(GZIP_BYTES_MAX as u64), body)
-        .await
-        .map_err(|_| Problem::bad_request("body_timeout", "the body did not arrive in time"))?
-        .map_err(|_| Problem::new(413, "payload_too_large", format!("a gzipped body of at most {GZIP_BYTES_MAX} bytes")))?
-        .to_bytes();
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(&bytes[..]).take(GUNZIP_BYTES_MAX + 1).read_to_end(&mut out).map_err(|e| Problem::bad_request("invalid_gzip", e.to_string()))?;
-    if out.len() as u64 > GUNZIP_BYTES_MAX {
-        return Err(Problem::new(413, "payload_too_large", "a body past its decompressed bound"));
-    }
-    Ok(Input::Whole(out))
+    Input::Stream { body: req.into_body(), gzip }
 }
 
-/// Copies a body into `out`, bounded by `max` bytes, its deadline, and its
-/// idle time.
-async fn spool_body(mut body: Incoming, out: &mut tokio::fs::File, max: u64) -> Result<(), Problem> {
+/// Bytes of a gzipped body inflated at once. deflate inflates at most
+/// about 1032 to 1, so one step holds about 4 MiB however the body was
+/// made; a request held whole (64 MiB in, 256 MiB out) let a few readers
+/// fill a box's memory with small bodies of zeros.
+const GUNZIP_STEP: usize = 4 * 1024;
+
+/// Copies a body into `out` as it arrives, gunzipped when `gzip`: at most
+/// `max` bytes written (and `GZIP_BYTES_MAX` read when gzipped), within
+/// its deadline and idle time. Answers the bytes written. A gzip stream's
+/// member ends it: what follows is read and dropped, as before.
+async fn pump<W: tokio::io::AsyncWrite + Unpin>(mut body: Incoming, gzip: bool, out: &mut W, max: u64) -> Result<u64, Problem> {
+    use std::io::Write as _;
+    let too_large = |what: &str| Problem::new(413, "payload_too_large", format!("{what} of at most {max} bytes"));
+    let bad_gzip = |e: std::io::Error| Problem::bad_request("invalid_gzip", e.to_string());
     let deadline = Instant::now() + body_deadline(max);
-    let mut total = 0u64;
-    // Bounded by `max` and the deadline.
+    let mut inflate = gzip.then(|| flate2::write::GzDecoder::new(Vec::new()));
+    let (mut read, mut written, mut ended) = (0u64, 0u64, false);
+    // Bounded by `max` (and GZIP_BYTES_MAX) and the deadline.
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let frame = match tokio::time::timeout(BODY_IDLE.min(left), body.frame()).await {
-            Err(_) => return Err(Problem::bad_request("body_timeout", "the push stalled or passed its deadline")),
-            Ok(None) => return Ok(()),
+            Err(_) => return Err(Problem::bad_request("body_timeout", "the body stalled or passed its deadline")),
+            Ok(None) => break,
             Ok(Some(f)) => f.map_err(|e| Problem::bad_request("invalid_body", e.to_string()))?,
         };
-        if let Ok(data) = frame.into_data() {
-            total += data.len() as u64;
-            if total > max {
-                return Err(Problem::new(413, "payload_too_large", format!("a push of at most {max} bytes")));
+        let Ok(data) = frame.into_data() else { continue };
+        read += data.len() as u64;
+        let Some(d) = inflate.as_mut() else {
+            written += data.len() as u64;
+            if written > max {
+                return Err(too_large("a body"));
             }
             out.write_all(&data).await.map_err(|e| Problem::unavailable(e.to_string()))?;
+            continue;
+        };
+        if read > GZIP_BYTES_MAX as u64 {
+            return Err(Problem::new(413, "payload_too_large", format!("a gzipped body of at most {GZIP_BYTES_MAX} bytes")));
+        }
+        let mut rest = &data[..];
+        // Bounded by the frame: each pass takes bytes or ends the member.
+        while !rest.is_empty() && !ended {
+            let step = &rest[..rest.len().min(GUNZIP_STEP)];
+            let n = d.write(step).map_err(bad_gzip)?;
+            ended = n == 0;
+            rest = &rest[n..];
+            let inflated = std::mem::take(d.get_mut());
+            written += inflated.len() as u64;
+            if written > max {
+                return Err(too_large("a body inflated"));
+            }
+            out.write_all(&inflated).await.map_err(|e| Problem::unavailable(e.to_string()))?;
         }
     }
+    if let Some(mut d) = inflate {
+        d.try_finish().map_err(bad_gzip)?;
+        let inflated = std::mem::take(d.get_mut());
+        written += inflated.len() as u64;
+        if written > max {
+            return Err(too_large("a body inflated"));
+        }
+        out.write_all(&inflated).await.map_err(|e| Problem::unavailable(e.to_string()))?;
+    }
+    Ok(written)
 }
 
 /// Feeds `input` into `stdin`, bounded by `max` bytes and the body's idle
 /// time.
 async fn feed(input: Input, mut stdin: tokio::process::ChildStdin, max: u64) -> Result<u64, String> {
-    let mut total = 0u64;
-    match input {
-        Input::Whole(b) => {
-            stdin.write_all(&b).await.map_err(|e| e.to_string())?;
-            total = b.len() as u64;
-        }
+    let total = match input {
         Input::File(path) => {
             let mut f = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
-            total = tokio::io::copy(&mut f, &mut stdin).await.map_err(|e| e.to_string())?;
+            tokio::io::copy(&mut f, &mut stdin).await.map_err(|e| e.to_string())?
         }
-        Input::Stream(mut body) => {
-            let deadline = Instant::now() + body_deadline(max);
-            // Bounded by `max` and the deadline.
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let frame = match tokio::time::timeout(BODY_IDLE.min(left), body.frame()).await {
-                    Err(_) => return Err("the body stalled".into()),
-                    Ok(None) => break,
-                    Ok(Some(f)) => f.map_err(|e| e.to_string())?,
-                };
-                if let Ok(data) = frame.into_data() {
-                    total += data.len() as u64;
-                    if total > max {
-                        return Err(format!("a body past {max} bytes"));
-                    }
-                    stdin.write_all(&data).await.map_err(|e| e.to_string())?;
-                }
-            }
-        }
-    }
+        Input::Stream { body, gzip } => pump(body, gzip, &mut stdin, max).await.map_err(|p| p.detail)?,
+    };
     stdin.shutdown().await.map_err(|e| e.to_string())?;
     Ok(total)
 }
 
 async fn upload_pack(h: &Arc<RepoHandle>, req: Request<Incoming>, env: Vec<(&'static str, String)>) -> Result<Resp, Problem> {
-    let input = input(req).await?;
+    let input = input(req);
     let mut proc = h.git.spawn("upload-pack", &["upload-pack", "--stateless-rpc", "."], &env, TRANSFER_LIMITS, Pipes { stdin: true, stdout: true }).await.map_err(|e| Problem::unavailable(e.to_string()))?;
     let stdin = proc.stdin().expect("piped");
     let mut stdout = proc.stdout().expect("piped");
@@ -333,11 +337,8 @@ async fn receive_pack(app: &App, h: &Arc<RepoHandle>, req: Request<Incoming>, en
     let file = spool.0.join("push");
     {
         let mut out = tokio::fs::File::create(&file).await.map_err(|e| Problem::unavailable(e.to_string()))?;
-        match input(req).await? {
-            Input::Whole(b) => out.write_all(&b).await.map_err(|e| Problem::unavailable(e.to_string()))?,
-            Input::Stream(body) => spool_body(body, &mut out, PUSH_BYTES_MAX).await?,
-            Input::File(_) => unreachable!("input answers no file"),
-        }
+        let Input::Stream { body, gzip } = input(req) else { unreachable!("input answers no file") };
+        pump(body, gzip, &mut out, if gzip { GUNZIP_BYTES_MAX } else { PUSH_BYTES_MAX }).await?;
         out.flush().await.map_err(|e| Problem::unavailable(e.to_string()))?;
     }
     let input = Input::File(file);
