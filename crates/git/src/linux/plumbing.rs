@@ -241,8 +241,10 @@ impl Repo {
             for d in dirs.iter().rev() {
                 match std::fs::File::open(d) {
                     Ok(f) => f.sync_all()?,
-                    // a delete's emptied directory, which git removes
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    // a delete's emptied directory, which git removes; or one
+                    // a later ref of the same push made a file (`a/b/c`
+                    // deleted, then `a` made): its new parent is synced
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -271,11 +273,14 @@ impl Repo {
         }
         let out = self.run(op, &["update-ref", "--stdin"], RunOpts { stdin: Some(tx.into_bytes()), deadline: write_deadline(0), ..RunOpts::read() }).await?;
         if out.success() {
+            // macrofiche's temporary refs need no sync: a crash brings one
+            // back at most, and boot deletes it
             let names: Vec<String> = ops
                 .iter()
                 .map(|o| match o {
                     RefOp::Create { name, .. } | RefOp::Update { name, .. } | RefOp::Delete { name, .. } => name.clone(),
                 })
+                .filter(|n| !n.starts_with("refs/macrofiche/"))
                 .collect();
             self.sync_refs(names).await.map_err(|source| GitError::Io { op, source })?;
             return Ok(Ok(()));

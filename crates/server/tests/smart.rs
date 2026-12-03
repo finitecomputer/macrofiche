@@ -205,3 +205,27 @@ fn a_push_on_a_stale_ref_is_refused_by_the_server() {
     assert_eq!(fx.head(&repo, "main").as_deref(), Some(c1.as_str()));
     assert_eq!(fx.raw("POST", &format!("/{repo}.git/git-receive-pack"), &[("authorization", &auth), ("content-type", "text/plain")], Send::Bytes(b"0000")).status, 415);
 }
+
+// Goal: a push that turns a ref directory into a ref lands and is
+// answered as landed: git deletes `refs/heads/a/b/c` (and its emptied
+// directories) before it makes `refs/heads/a`, and syncing what the moves
+// changed must not stop at `refs/heads/a/b`, now a file's path (ENOTDIR),
+// after the push has landed. A tag pushed alone moves too. Method: the
+// real client pushes the delete, the branch and a tag in one push.
+#[test]
+fn a_push_that_replaces_a_ref_directory_lands() {
+    let fx = Fx::start("smart-ref-dir");
+    let repo = fx.create_repo("refdir--paul");
+    let c1 = fx.commit_at_head(&repo, &[up("a.txt", b"a")]);
+    assert_eq!(fx.create_branch(&repo, &c1, "a/b/c", false).status, 200);
+    let home = macrofiche_testkit::scratch("smart-ref-dir-home");
+    let url = remote(&fx, &repo, &["git:read", "git:write"]);
+    ok(&git(&home, &home, &["clone", "--quiet", &url, "w"]));
+    let w = home.join("w");
+    let o = git(&w, &home, &["push", "--porcelain", "origin", ":refs/heads/a/b/c", "HEAD:refs/heads/a"]);
+    assert!(o.status.success(), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!((fx.head(&repo, "a/b/c"), fx.head(&repo, "a").as_deref()), (None, Some(c1.as_str())));
+    ok(&git(&w, &home, &["tag", "v1"]));
+    ok(&git(&w, &home, &["push", "--quiet", "origin", "refs/tags/v1"]));
+    assert_eq!(ok(&git(&w, &home, &["ls-remote", "origin", "refs/tags/v1"])).split_whitespace().next(), Some(c1.as_str()));
+}
