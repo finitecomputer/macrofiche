@@ -202,6 +202,37 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// Entries a new repository holds, at most, when `sync_tree` syncs it.
+pub const NEW_REPO_ENTRIES_MAX: usize = 1024;
+
+/// fsync on every file and directory under `dir` (a repository just made,
+/// some dozen entries), each directory after what it holds.
+pub fn sync_tree(dir: &Path) -> std::io::Result<()> {
+    let mut seen = 0usize;
+    let mut stack = vec![(dir.to_path_buf(), false)];
+    // Bounded by NEW_REPO_ENTRIES_MAX entries.
+    while let Some((d, listed)) = stack.pop() {
+        if listed {
+            sync_dir(&d)?;
+            continue;
+        }
+        stack.push((d.clone(), true));
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            seen += 1;
+            if seen > NEW_REPO_ENTRIES_MAX {
+                return Err(std::io::Error::other(format!("{} holds more than {NEW_REPO_ENTRIES_MAX} entries", dir.display())));
+            }
+            if e.file_type()?.is_dir() {
+                stack.push((e.path(), false));
+            } else {
+                std::fs::File::open(e.path())?.sync_all()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

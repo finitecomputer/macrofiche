@@ -251,7 +251,15 @@ impl Store {
             let meta = RepoMeta { repo_id: id.clone(), repo_name: name.into(), org: org.into(), default_branch: default_branch.into(), created_at_ms: now_ms, deleted_at_ms: None };
             let bytes = serde_json::to_vec_pretty(&meta).expect("a meta serializes");
             repo::write_durably(&tmp.join(registry::META_FILE), &bytes)?;
-            std::fs::create_dir_all(self.layout.org(org))?;
+            // git init syncs nothing (its fsync config comes after it), so
+            // a power cut after the answer could leave HEAD empty: a
+            // directory git refuses, which stopped boot for every org
+            registry::sync_tree(&tmp)?;
+            let org_dir = self.layout.org(org);
+            if !org_dir.exists() {
+                std::fs::create_dir_all(&org_dir)?;
+                registry::sync_dir(&self.layout.repos())?;
+            }
             registry::rename_noreplace(&tmp, &self.layout.repo(org, &id))?;
             Ok::<_, StoreError>(meta)
         }
