@@ -18,7 +18,8 @@ use macrofiche_contract::limits::{
     BLOB_BYTES_MAX, CHUNK_DECODED_BYTES_MAX, CONTENT_ID_BYTES_MAX, MESSAGE_BYTES_MAX, PACK_DECODED_BYTES_MAX, PACK_FILES_MAX, PACK_LINE_BYTES_MAX, PACK_METADATA_BYTES_MAX,
 };
 use macrofiche_contract::names::{self, Expected};
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 /// A person a commit names, as sent (checked by the store, as git checks
@@ -133,10 +134,147 @@ struct RawMeta {
     commit_message: Option<String>,
     author: Option<Person>,
     committer: Option<Person>,
+    #[serde(default, deserialize_with = "files_within_bound")]
     files: Option<Vec<RawFile>>,
     base_branch: Option<String>,
     ephemeral: Option<bool>,
     base_is_ephemeral: Option<bool>,
+}
+
+/// `files`, holding at most one more than a pack may change: the rest are
+/// read past unheld, and `check_metadata` refuses the pack for its count
+/// (413). A 16 MiB line can list millions of files.
+fn files_within_bound<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<RawFile>>, D::Error> {
+    struct Files;
+    impl<'de> Visitor<'de> for Files {
+        type Value = Option<Vec<RawFile>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of files")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_seq(Files)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut files = Vec::new();
+            // Bounded by PACK_FILES_MAX + 1 entries held, then by the line.
+            while files.len() <= PACK_FILES_MAX {
+                match seq.next_element::<RawFile>()? {
+                    Some(f) => files.push(f),
+                    None => return Ok(Some(files)),
+                }
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(Some(files))
+        }
+    }
+    d.deserialize_option(Files)
+}
+
+/// The first line's `metadata`: an object, read as one, or anything else.
+enum MetaField {
+    Object(Box<RawMeta>),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for MetaField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<MetaField, D::Error> {
+        struct Field;
+        impl<'de> Visitor<'de> for Field {
+            type Value = MetaField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the metadata object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<MetaField, A::Error> {
+                RawMeta::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(|m| MetaField::Object(Box::new(m)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MetaField, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MetaField::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<MetaField, E> {
+                Ok(MetaField::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<MetaField, E> {
+                Ok(MetaField::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<MetaField, E> {
+                Ok(MetaField::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<MetaField, E> {
+                Ok(MetaField::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<MetaField, E> {
+                Ok(MetaField::Other)
+            }
+            fn visit_unit<E>(self) -> Result<MetaField, E> {
+                Ok(MetaField::Other)
+            }
+        }
+        d.deserialize_any(Field)
+    }
+}
+
+/// A pack's first line, read straight into its metadata (never a JSON
+/// tree of the whole line, which for a 16 MiB line of empty objects held
+/// 2 GiB): `None` when it is no object or names no `metadata` object.
+/// Other members are read past unheld; a `metadata` named twice is the
+/// last, as a JSON object reads.
+struct FirstLine(Option<Box<RawMeta>>);
+
+impl<'de> Deserialize<'de> for FirstLine {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<FirstLine, D::Error> {
+        struct Line;
+        impl<'de> Visitor<'de> for Line {
+            type Value = FirstLine;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FirstLine, A::Error> {
+                let mut meta = None;
+                // Bounded by the line: each pass takes one member.
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k == "metadata" {
+                        meta = match map.next_value::<MetaField>()? {
+                            MetaField::Object(m) => Some(m),
+                            MetaField::Other => None,
+                        };
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(FirstLine(meta))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FirstLine, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FirstLine(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<FirstLine, E> {
+                Ok(FirstLine(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<FirstLine, E> {
+                Ok(FirstLine(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<FirstLine, E> {
+                Ok(FirstLine(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<FirstLine, E> {
+                Ok(FirstLine(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<FirstLine, E> {
+                Ok(FirstLine(None))
+            }
+            fn visit_unit<E>(self) -> Result<FirstLine, E> {
+                Ok(FirstLine(None))
+            }
+        }
+        d.deserialize_any(Line)
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,10 +448,11 @@ impl Parser {
             return Ok(None);
         }
         if self.files.is_none() {
-            let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| PackError::Empty)?;
-            let Some(meta) = v.get("metadata").filter(|m| m.is_object()) else { return Err(PackError::FirstNotMetadata) };
-            let raw: RawMeta = serde_json::from_value(meta.clone()).map_err(|e| invalid(format!("metadata: {e}")))?;
-            let meta = check_metadata(raw)?;
+            // JSON at all (read past, nothing held), then its metadata
+            serde_json::from_slice::<IgnoredAny>(line).map_err(|_| PackError::Empty)?;
+            let first: FirstLine = serde_json::from_slice(line).map_err(|e| invalid(format!("metadata: {e}")))?;
+            let Some(raw) = first.0 else { return Err(PackError::FirstNotMetadata) };
+            let meta = check_metadata(*raw)?;
             for (i, f) in meta.files.iter().enumerate() {
                 if let Op::Upsert { content_id, .. } = &f.op {
                     self.ids.insert(content_id.clone(), i);
