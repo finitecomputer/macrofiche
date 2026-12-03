@@ -8,10 +8,10 @@ workspace of its own, so the service's pins and profile stay as they are.
 |---|---|---|
 | `pack` | a commit pack's body (`macrofiche-pack`), cut into pieces the input chooses | never panics; how the body is cut changes nothing; a pack taken is whole (every upsert ended, bytes add up, no chunk for a delete) |
 | `names` | query strings, path segments, cursors, org, repo, branch and file names, expected shas (`macrofiche-contract`) | never panics; a cursor read back encodes to one that reads the same; a path taken is quoted for fast-import so git's own unquoting gives it back |
-| `time` | any second a commit can carry (`rfc3339`, `http_date`) | never panics: a pushed commit's dates are its pusher's |
+| `time` | any second a commit can carry (`rfc3339`, `http_date`) | never panics: a pushed commit's dates are its pusher's; a time with a four-digit year reads back as its second |
 | `token` | a bearer token whole, or a header and claims signed with a fixed org key (`macrofiche-auth`) | never panics; a token taken is alive, at most an hour ahead, its org's, with a repo claim where its scopes need one |
 | `git_output` | `ls-tree`, `diff-tree`, `merge-tree`, `cat-file`, raw commits, `rev-list`, `for-each-ref` output (`macrofiche-git::parse`) | never panics; each keeps to its bound. A pushed commit's headers, message and paths are its pusher's |
-| `record` | the last-commit index's records (`macrofiche-store::lastcommit`), a chain of them | never panics; a record read writes back to bytes that read the same; a chain rebuilds or is refused |
+| `record` | the last-commit index's records (`macrofiche-store::lastcommit`), a chain of them | never panics; a record read writes back to bytes that read the same; a snapshot alone rebuilds to its own map; a chain rebuilds or is refused |
 | `smart` | smart HTTP's paths and `Authorization` forms (`macrofiche::smart`) | never panics; a path taken names a valid repository and one of git's three endpoints |
 
 ## Running
@@ -20,6 +20,7 @@ workspace of its own, so the service's pins and profile stay as they are.
 rustup toolchain install nightly --profile minimal
 cargo install cargo-fuzz --version 0.13.2 --locked
 cd fuzz
+tar -xzf corpus.tar.gz    # corpus/<target>/, the last campaign's
 cargo +nightly fuzz run pack corpus/pack seeds/pack -- -dict=pack.dict -max_total_time=600
 cargo +nightly fuzz run time corpus/time seeds/time -- -max_len=8
 ```

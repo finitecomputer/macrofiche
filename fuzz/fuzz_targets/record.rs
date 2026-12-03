@@ -6,7 +6,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use macrofiche_store::lastcommit::{rebuild, Record};
+use macrofiche_store::lastcommit::{rebuild, Body, Record};
 
 fuzz_target!(|data: &[u8]| {
     let mut chain = Vec::new();
@@ -16,6 +16,13 @@ fuzz_target!(|data: &[u8]| {
             let again = Record::decode(&r.encode()).expect("a record written reads back");
             assert_eq!(again, r);
             chain.push(r);
+        }
+    }
+    if let Some(first) = chain.first() {
+        if let Body::Snapshot(m) = &first.body {
+            let alone = rebuild(std::slice::from_ref(first)).expect("a snapshot alone rebuilds");
+            assert_eq!(alone.len(), m.len());
+            assert!(m.iter().all(|(p, c)| alone.get(p) == Some(c)));
         }
     }
     let _ = rebuild(&chain);
