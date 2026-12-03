@@ -105,6 +105,10 @@ pub struct Fsck {
     pub stderr: String,
 }
 
+/// Entries `sync_ref_tree` walks under `refs/` before it refuses: past
+/// the 100,000 refs a listing takes, with room.
+pub const REF_TREE_ENTRIES_MAX: usize = 1_000_000;
+
 fn ref_name_ok(name: &str) -> bool {
     name.starts_with("refs/") && !name.bytes().any(|b| b <= b' ' || b == 0x7f)
 }
@@ -219,6 +223,83 @@ impl Repo {
         Oid::parse(&id).ok_or_else(|| GitError::Protocol { op, detail: format!("get-mark answered {id:?}") })
     }
 
+    /// Makes the moves of `names` durable. git syncs a ref's lock file
+    /// before it renames it into place (`core.fsync`), but never the
+    /// directory the rename changes, so the move itself waits for the
+    /// filesystem's next commit (ext4: its next journal commit, up to 5 s)
+    /// and a power cut before then puts the ref back where it was, after
+    /// git and macrofiche have answered. Each directory from a ref's own up
+    /// to the repository is synced: the new entry, a new directory's entry
+    /// in its parent, and `packed-refs` (a deleted packed ref rewrites it).
+    pub async fn sync_refs(&self, names: Vec<String>) -> std::io::Result<()> {
+        let mut dirs = std::collections::BTreeSet::new();
+        for n in &names {
+            let mut p = self.dir().join(n);
+            // Bounded by the ref's segments: each pass goes up one.
+            while p.pop() && p.starts_with(self.dir()) {
+                dirs.insert(p.clone());
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            // deepest first, so a new directory is synced before its parent
+            for d in dirs.iter().rev() {
+                match std::fs::File::open(d) {
+                    Ok(f) => f.sync_all()?,
+                    // a delete's emptied directory, which git removes; or one
+                    // a later ref of the same push made a file (`a/b/c`
+                    // deleted, then `a` made): its new parent is synced
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// After a push: every directory under `refs/`, deepest first, then
+    /// the repository's own (`packed-refs`), synced, so whatever refs
+    /// receive-pack moved are durable without reading their names (which
+    /// git lets be any bytes). A few directories in all, however many refs.
+    pub async fn sync_ref_tree(&self) -> std::io::Result<()> {
+        let root = self.dir().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR);
+            let (mut stack, mut dirs, mut seen) = (vec![root.join("refs")], Vec::new(), 0usize);
+            // Bounded by REF_TREE_ENTRIES_MAX entries.
+            while let Some(d) = stack.pop() {
+                let entries = match std::fs::read_dir(&d) {
+                    Ok(e) => e,
+                    Err(e) if gone(&e) => continue,
+                    Err(e) => return Err(e),
+                };
+                for e in entries {
+                    let e = e?;
+                    seen += 1;
+                    if seen > REF_TREE_ENTRIES_MAX {
+                        return Err(std::io::Error::other(format!("{} holds more than {REF_TREE_ENTRIES_MAX} refs", root.display())));
+                    }
+                    if e.file_type()?.is_dir() {
+                        stack.push(e.path());
+                    }
+                }
+                dirs.push(d);
+            }
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for d in dirs.iter().chain(std::iter::once(&root)) {
+                match std::fs::File::open(d) {
+                    Ok(f) => f.sync_all()?,
+                    Err(e) if gone(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     /// One `update-ref --stdin` transaction: all of `ops` or none.
     /// `Ok(Err(_))` is git's refusal, read from its stderr.
     pub async fn update_refs(&self, ops: &[RefOp]) -> Result<Result<(), RefRefusal>, GitError> {
@@ -238,6 +319,16 @@ impl Repo {
         }
         let out = self.run(op, &["update-ref", "--stdin"], RunOpts { stdin: Some(tx.into_bytes()), deadline: write_deadline(0), ..RunOpts::read() }).await?;
         if out.success() {
+            // macrofiche's temporary refs need no sync: a crash brings one
+            // back at most, and boot deletes it
+            let names: Vec<String> = ops
+                .iter()
+                .map(|o| match o {
+                    RefOp::Create { name, .. } | RefOp::Update { name, .. } | RefOp::Delete { name, .. } => name.clone(),
+                })
+                .filter(|n| !n.starts_with("refs/macrofiche/"))
+                .collect();
+            self.sync_refs(names).await.map_err(|source| GitError::Io { op, source })?;
             return Ok(Ok(()));
         }
         match classify_update_ref(&out.stderr) {

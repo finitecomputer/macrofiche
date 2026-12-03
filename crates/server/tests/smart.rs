@@ -246,6 +246,40 @@ fn a_commit_dated_past_9999_is_served() {
     assert_eq!(fx.head(&repo, "main").as_deref(), Some(pushed.as_str()), "the server still answers");
 }
 
+// Goal: a push that turns a ref directory into a ref lands and is
+// answered as landed: git deletes `refs/heads/a/b/c` (and its emptied
+// directories) before it makes `refs/heads/a`, and syncing what the moves
+// changed must not stop at `refs/heads/a/b`, now a file's path (ENOTDIR),
+// after the push has landed. A tag pushed alone moves too. Method: the
+// real client pushes the delete, the branch and a tag in one push.
+#[test]
+fn a_push_that_replaces_a_ref_directory_lands() {
+    let fx = Fx::start("smart-ref-dir");
+    let repo = fx.create_repo("refdir--paul");
+    let c1 = fx.commit_at_head(&repo, &[up("a.txt", b"a")]);
+    assert_eq!(fx.create_branch(&repo, &c1, "a/b/c", false).status, 200);
+    let home = macrofiche_testkit::scratch("smart-ref-dir-home");
+    let url = remote(&fx, &repo, &["git:read", "git:write"]);
+    ok(&git(&home, &home, &["clone", "--quiet", &url, "w"]));
+    let w = home.join("w");
+    let o = git(&w, &home, &["push", "--porcelain", "origin", ":refs/heads/a/b/c", "HEAD:refs/heads/a"]);
+    assert!(o.status.success(), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!((fx.head(&repo, "a/b/c"), fx.head(&repo, "a").as_deref()), (None, Some(c1.as_str())));
+    ok(&git(&w, &home, &["tag", "v1"]));
+    ok(&git(&w, &home, &["push", "--quiet", "origin", "refs/tags/v1"]));
+    assert_eq!(ok(&git(&w, &home, &["ls-remote", "origin", "refs/tags/v1"])).split_whitespace().next(), Some(c1.as_str()));
+    // a tag whose name is not UTF-8 (git takes any bytes): the push lands
+    // and answers so, and the next push is not stopped by it
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::OsStr::from_bytes(b"refs/tags/v\xff");
+    let o = Command::new(CLIENT).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").current_dir(&w).arg("update-ref").arg(raw).arg("HEAD").output().unwrap();
+    ok(&o);
+    let o = Command::new(CLIENT).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").current_dir(&w).args(["push", "--quiet", "origin"]).arg(raw).output().unwrap();
+    ok(&o);
+    ok(&git(&w, &home, &["push", "--quiet", "origin", "HEAD:refs/heads/after-raw"]));
+    assert_eq!(fx.head(&repo, "after-raw").as_deref(), Some(c1.as_str()));
+}
+
 /// `bytes` gzipped, as git's client gzips a request.
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     use std::io::Write;

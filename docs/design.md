@@ -100,6 +100,11 @@ the only writer. A deleted repository (5.13) keeps its `repo.json`,
 marked with `deleted_at_ms`, and nothing else: it serves nothing, leaves
 the org's list, and its name and id stay taken.
 
+A repository is made in `tmp/` and synced whole (every file and
+directory `git init` wrote: git syncs nothing before its config says
+so) before its rename into place; a power cut after a create left an
+empty `HEAD` that stopped boot.
+
 Each repository is created with this config (library.md,
 Recommendation): `core.fsync=all` and `core.fsyncMethod=fsync`;
 `core.bigFileThreshold=1m`; `gc.auto=0`, `maintenance.auto=false`;
@@ -238,7 +243,12 @@ a policy choice rather than the service's behaviour.
    written and fsynced.
 6. One `update-ref --stdin` transaction: `update refs/heads/<b> <new>
    <tip>` (or `create`), `delete` of the temporary ref. git's ref
-   transaction is the compare-and-swap; it fsyncs the ref.
+   transaction is the compare-and-swap; it fsyncs the ref's lock file
+   but never the directory its rename changes, so macrofiche then syncs
+   each directory from the ref's up to the repository (a push's moved
+   branches too). Without it a power cut within ext4's next journal
+   commit (5 s) put the branch back after its 201
+   (`crates/server/tests/disk.rs`).
 7. Answer 201; queue the webhook; remove the spools.
 
 A pack whose answer is lost has landed by step 6, so a client that

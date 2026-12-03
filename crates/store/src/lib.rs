@@ -54,6 +54,9 @@ pub struct Store {
     rng: ring::rand::SystemRandom,
     gc_at: Mutex<HashMap<String, Instant>>,
     dirty: repo::Dirty,
+    /// Repositories boot could not read (`org/id`): every call to one is
+    /// refused (503) until its operator mends it and restarts.
+    unreadable: Mutex<std::collections::HashSet<String>>,
 }
 
 /// One repository's maintenance, as it went.
@@ -174,6 +177,7 @@ impl Store {
             rng: ring::rand::SystemRandom::new(),
             gc_at: Mutex::new(HashMap::new()),
             dirty: Arc::new(Mutex::new(HashMap::new())),
+            unreadable: Mutex::new(std::collections::HashSet::new()),
         });
         let metas: Vec<RepoMeta> = {
             let mut reg = store.registry.lock().expect("the registry lock");
@@ -188,11 +192,22 @@ impl Store {
                 rec.deleted += 1;
                 continue;
             }
-            recovery::sweep_repo(&dir, &mut rec)?;
-            let git = store.engine.repo(&dir)?;
-            for (name, oid) in git.refs("refs/macrofiche/tmp/").await? {
-                git.update_refs(&[RefOp::Delete { name, old: oid }]).await?.map_err(|r| StoreError::Internal(format!("a temporary ref: {r:?}")))?;
-                rec.temp_refs += 1;
+            // One repository git cannot read (its disk, a power cut) is
+            // reported and left to answer 503, never a reason to serve no
+            // other: boot used to stop at it, every org's with it.
+            let recovered = async {
+                recovery::sweep_repo(&dir, &mut rec)?;
+                let git = store.engine.repo(&dir)?;
+                for (name, oid) in git.refs("refs/macrofiche/tmp/").await? {
+                    git.update_refs(&[RefOp::Delete { name, old: oid }]).await?.map_err(|r| StoreError::Internal(format!("a temporary ref: {r:?}")))?;
+                    rec.temp_refs += 1;
+                }
+                Ok::<_, StoreError>(())
+            }
+            .await;
+            if let Err(e) = recovered {
+                rec.unreadable.push(format!("{}/{}: {e}", m.org, m.repo_id));
+                store.unreadable.lock().expect("the unreadable lock").insert(key(&m.org, &m.repo_id));
             }
         }
         Ok((store, rec))
@@ -251,7 +266,15 @@ impl Store {
             let meta = RepoMeta { repo_id: id.clone(), repo_name: name.into(), org: org.into(), default_branch: default_branch.into(), created_at_ms: now_ms, deleted_at_ms: None };
             let bytes = serde_json::to_vec_pretty(&meta).expect("a meta serializes");
             repo::write_durably(&tmp.join(registry::META_FILE), &bytes)?;
-            std::fs::create_dir_all(self.layout.org(org))?;
+            // git init syncs nothing (its fsync config comes after it), so
+            // a power cut after the answer could leave HEAD empty: a
+            // directory git refuses, which stopped boot for every org
+            registry::sync_tree(&tmp)?;
+            let org_dir = self.layout.org(org);
+            if !org_dir.exists() {
+                std::fs::create_dir_all(&org_dir)?;
+                registry::sync_dir(&self.layout.repos())?;
+            }
             registry::rename_noreplace(&tmp, &self.layout.repo(org, &id))?;
             Ok::<_, StoreError>(meta)
         }
@@ -312,6 +335,9 @@ impl Store {
 
     fn handle(&self, meta: RepoMeta) -> Result<Arc<RepoHandle>, StoreError> {
         let k = key(&meta.org, &meta.repo_id);
+        if self.unreadable.lock().expect("the unreadable lock").contains(&k) {
+            return Err(StoreError::Unavailable(format!("repository {k} could not be read at boot; it serves nothing until it is mended and macrofiche restarts")));
+        }
         let mut handles = self.handles.lock().expect("the handles lock");
         if let Some(h) = handles.get(&k).and_then(Weak::upgrade) {
             drop(handles);

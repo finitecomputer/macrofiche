@@ -380,6 +380,10 @@ async fn receive_pack(app: &App, h: &Arc<RepoHandle>, req: Request<Incoming>, en
             eprintln!("{}", json!({ "event": "push.input", "error": e, "stderr": String::from_utf8_lossy(&errs) }));
         }
         let report = report.map_err(|e| Problem::unavailable(e.to_string()))?;
+        // receive-pack's moves are git's renames, as update-ref's are: made
+        // durable before the answer, whatever refs it moved (tags too) and
+        // whatever their names, before any is read
+        h2.git.sync_ref_tree().await.map_err(|e| Problem::unavailable(e.to_string()))?;
         let after = h2.git.refs("refs/heads/").await.map_err(|e| Problem::unavailable(e.to_string()))?;
         let moved = moves(&before, &after);
         for m in &moved {

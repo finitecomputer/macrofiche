@@ -26,6 +26,9 @@ pub struct Recovery {
     /// Deleted repositories whose leftovers were removed (a no-op unless
     /// a delete was cut short).
     pub deleted: usize,
+    /// Repositories boot could not sweep or read (`<org>/<id>: <why>`):
+    /// left to answer 503 while every other one serves.
+    pub unreadable: Vec<String>,
 }
 
 fn is_temp_name(name: &str) -> bool {

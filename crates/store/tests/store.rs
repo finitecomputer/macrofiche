@@ -407,6 +407,35 @@ async fn a_path_that_is_not_utf8_is_never_dropped_unnamed() {
     assert_eq!(s.dirty(), 1, "a refused pack's objects wait for maintenance");
 }
 
+// Goal: one repository git cannot read never stops the store opening:
+// a power cut after a create could leave its HEAD empty, and boot's sweep
+// of temporary refs failed on it ("not a git repository"), so the server
+// would not start and every org's repositories went with that one. Now
+// boot reports it and goes on: the others serve, it answers 503. Method:
+// two repositories, one's HEAD emptied, the store opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_repository_does_not_stop_boot() {
+    let (s, root) = store().await;
+    for name in ["broken", "fine"] {
+        s.create_repo("o", name, "main", 1).await.unwrap();
+        let r = s.repo("o", name).await.unwrap();
+        commit(&r, &root, "main", &[F::Up("a", name.as_bytes())], 1_790_000_000).await;
+    }
+    let broken = s.repo("o", "broken").await.unwrap().dir.clone();
+    drop(s);
+    std::fs::write(broken.join("HEAD"), b"").unwrap();
+    let (s, rec) = Store::open(root.join("state"), Settings::linux(macrofiche_testkit::git_prefix())).await.expect("the store opens");
+    assert_eq!(rec.unreadable.len(), 1, "{rec:?}");
+    assert!(rec.unreadable[0].contains(broken.file_name().unwrap().to_str().unwrap().trim_end_matches(".git")), "{rec:?}");
+    let fine = s.repo("o", "fine").await.unwrap();
+    let tip = fine.branch("main", false).await.unwrap().expect("fine serves");
+    assert_eq!(fine.file(tip, "a").await.unwrap().map(|f| f.size), Some(4));
+    // the unreadable one refuses every call, a delete too, with 503
+    assert!(matches!(s.repo("o", "broken").await, Err(StoreError::Unavailable(_))), "reads and writes: 503");
+    assert!(matches!(s.delete_repo("o", "broken", 2).await, Err(StoreError::Unavailable(_))), "a delete: 503, its data kept");
+    assert!(broken.join("objects").exists());
+}
+
 // Goal: last commits are git's through merges, restores and fast-forwards,
 // and across a snapshot boundary (more than SNAPSHOT_EVERY commits).
 // Method: a history of 40 commits on main, a live branch with a rollback
