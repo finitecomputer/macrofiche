@@ -105,6 +105,10 @@ pub struct Fsck {
     pub stderr: String,
 }
 
+/// Entries `sync_ref_tree` walks under `refs/` before it refuses: past
+/// the 100,000 refs a listing takes, with room.
+pub const REF_TREE_ENTRIES_MAX: usize = 1_000_000;
+
 fn ref_name_ok(name: &str) -> bool {
     name.starts_with("refs/") && !name.bytes().any(|b| b <= b' ' || b == 0x7f)
 }
@@ -245,6 +249,48 @@ impl Repo {
                     // a later ref of the same push made a file (`a/b/c`
                     // deleted, then `a` made): its new parent is synced
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// After a push: every directory under `refs/`, deepest first, then
+    /// the repository's own (`packed-refs`), synced, so whatever refs
+    /// receive-pack moved are durable without reading their names (which
+    /// git lets be any bytes). A few directories in all, however many refs.
+    pub async fn sync_ref_tree(&self) -> std::io::Result<()> {
+        let root = self.dir().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR);
+            let (mut stack, mut dirs, mut seen) = (vec![root.join("refs")], Vec::new(), 0usize);
+            // Bounded by REF_TREE_ENTRIES_MAX entries.
+            while let Some(d) = stack.pop() {
+                let entries = match std::fs::read_dir(&d) {
+                    Ok(e) => e,
+                    Err(e) if gone(&e) => continue,
+                    Err(e) => return Err(e),
+                };
+                for e in entries {
+                    let e = e?;
+                    seen += 1;
+                    if seen > REF_TREE_ENTRIES_MAX {
+                        return Err(std::io::Error::other(format!("{} holds more than {REF_TREE_ENTRIES_MAX} refs", root.display())));
+                    }
+                    if e.file_type()?.is_dir() {
+                        stack.push(e.path());
+                    }
+                }
+                dirs.push(d);
+            }
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for d in dirs.iter().chain(std::iter::once(&root)) {
+                match std::fs::File::open(d) {
+                    Ok(f) => f.sync_all()?,
+                    Err(e) if gone(&e) => {}
                     Err(e) => return Err(e),
                 }
             }

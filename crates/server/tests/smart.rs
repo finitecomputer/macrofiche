@@ -228,4 +228,14 @@ fn a_push_that_replaces_a_ref_directory_lands() {
     ok(&git(&w, &home, &["tag", "v1"]));
     ok(&git(&w, &home, &["push", "--quiet", "origin", "refs/tags/v1"]));
     assert_eq!(ok(&git(&w, &home, &["ls-remote", "origin", "refs/tags/v1"])).split_whitespace().next(), Some(c1.as_str()));
+    // a tag whose name is not UTF-8 (git takes any bytes): the push lands
+    // and answers so, and the next push is not stopped by it
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::OsStr::from_bytes(b"refs/tags/v\xff");
+    let o = Command::new(CLIENT).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").current_dir(&w).arg("update-ref").arg(raw).arg("HEAD").output().unwrap();
+    ok(&o);
+    let o = Command::new(CLIENT).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").current_dir(&w).args(["push", "--quiet", "origin"]).arg(raw).output().unwrap();
+    ok(&o);
+    ok(&git(&w, &home, &["push", "--quiet", "origin", "HEAD:refs/heads/after-raw"]));
+    assert_eq!(fx.head(&repo, "after-raw").as_deref(), Some(c1.as_str()));
 }
