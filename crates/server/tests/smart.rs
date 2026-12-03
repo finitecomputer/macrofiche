@@ -252,6 +252,9 @@ fn a_gzipped_request_is_inflated_as_it_arrives() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let (own, _) = sampler.join().unwrap();
     assert!(own > 0, "the sampler read macrofiche's memory");
+    // each body was read to its end and inflated whole into its spool:
+    // receive-pack ran and answered (its report says the pack is bad)
+    assert_eq!(statuses, [200; 6], "every push was taken whole");
     assert!(own < 128 << 10, "six gzipped pushes of zeros took macrofiche to {} MiB (answers {statuses:?})", own >> 10);
     assert!(fx.head(&repo, "main").is_some(), "and it serves on");
 
