@@ -321,8 +321,10 @@ async fn an_unreadable_repository_does_not_stop_boot() {
     let fine = s.repo("o", "fine").await.unwrap();
     let tip = fine.branch("main", false).await.unwrap().expect("fine serves");
     assert_eq!(fine.file(tip, "a").await.unwrap().map(|f| f.size), Some(4));
-    let broken = s.repo("o", "broken").await.unwrap();
-    assert!(matches!(broken.branch("main", false).await, Err(StoreError::Unavailable(_)) | Err(StoreError::Internal(_))), "the broken one answers 503 or 500, never 404");
+    // the unreadable one refuses every call, a delete too, with 503
+    assert!(matches!(s.repo("o", "broken").await, Err(StoreError::Unavailable(_))), "reads and writes: 503");
+    assert!(matches!(s.delete_repo("o", "broken", 2).await, Err(StoreError::Unavailable(_))), "a delete: 503, its data kept");
+    assert!(broken.join("objects").exists());
 }
 
 // Goal: last commits are git's through merges, restores and fast-forwards,
