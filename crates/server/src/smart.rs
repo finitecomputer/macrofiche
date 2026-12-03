@@ -379,6 +379,9 @@ async fn receive_pack(app: &App, h: &Arc<RepoHandle>, req: Request<Incoming>, en
         let report = report.map_err(|e| Problem::unavailable(e.to_string()))?;
         let after = h2.git.refs("refs/heads/").await.map_err(|e| Problem::unavailable(e.to_string()))?;
         let moved = moves(&before, &after);
+        // receive-pack's moves are git's renames, as update-ref's are: made
+        // durable before the answer (Repo::sync_refs)
+        h2.git.sync_refs(moved.iter().map(|m| m.ref_name.clone()).collect()).await.map_err(|e| Problem::unavailable(e.to_string()))?;
         for m in &moved {
             if !m.after.is_zero() {
                 // The pushed commits get their records now, so a listing
