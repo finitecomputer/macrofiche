@@ -17,8 +17,12 @@ const WRITERS: usize = 4;
 
 /// A writer's loop until the server dies: each commit a 256 KiB file
 /// (fast-import is mid-pack often when the kill lands) and a counter,
-/// each acknowledged sha kept.
-fn writer(url: String, token: String, repo: String, w: usize, acked: Arc<Mutex<Vec<String>>>, stop: Arc<AtomicBool>) {
+/// each acknowledged sha kept. The counter names the round as well as the
+/// writer and its count, so no commit's tree is ever main's tree already:
+/// a writer's first commit of a round, same as its first of the round
+/// before when that one was main's last, would change nothing, and a
+/// write that changes nothing is refused (412).
+fn writer(url: String, token: String, repo: String, round: usize, w: usize, acked: Arc<Mutex<Vec<String>>>, stop: Arc<AtomicBool>) {
     let mut n = 0u64;
     let big: Vec<u8> = (0..256 * 1024).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ w as u8).collect();
     let auth = format!("Bearer {token}");
@@ -28,7 +32,7 @@ fn writer(url: String, token: String, repo: String, w: usize, acked: Arc<Mutex<V
         let Ok(b) = branch else { return };
         let head = b.json()["branch"]["head_sha"].as_str().map(str::to_string);
         n += 1;
-        let counter = format!("{w} {n}");
+        let counter = format!("{round} {w} {n}");
         let path = format!("w{w}/big.bin");
         let body = commit_pack("main", head.as_deref(), "crash round", ("fragment/1a2b3c4d", "1a2b3c4d@users.fragment"), &[up(&path, &big), up("counter.txt", counter.as_bytes())]);
         let a = request(&url, "POST", &Fx::repo_path(&repo, "commit-pack"), &[("authorization", &auth), ("content-type", "application/x-ndjson")], Send::Bytes(&body), Sink::Keep);
@@ -63,7 +67,7 @@ fn kill_nine_mid_write_then_restart() {
         let threads: Vec<_> = (0..WRITERS)
             .map(|w| {
                 let (url, token, repo, acked, stop) = (server.url.clone(), token.clone(), repo.clone(), acked.clone(), stop.clone());
-                std::thread::spawn(move || writer(url, token, repo, w, acked, stop))
+                std::thread::spawn(move || writer(url, token, repo, round, w, acked, stop))
             })
             .collect();
         seed ^= seed << 13;
