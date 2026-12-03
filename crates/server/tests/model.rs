@@ -14,7 +14,9 @@
 //! meeting in a merge) it takes the store's answer and checks that it is
 //! consistent.
 //!
-//! A run repeats by its seed (but for where a kill lands in a write): `MACROFICHE_MODEL_SEEDS` (a list,
+//! A run repeats by its seed, but for where a kill lands in a write (which
+//! may be before or after it) and for writes the server's clock makes
+//! equal or not (two restores of one base in the same second share a sha): `MACROFICHE_MODEL_SEEDS` (a list,
 //! or `a..b`; default `1..4`) and `MACROFICHE_MODEL_STEPS` (default 120).
 //! A failure prints the seed and the steps that led to it.
 
@@ -259,7 +261,15 @@ impl Run {
                 self.fail(format!("{name} {branch} {path}: read {:?}", got.map(|g| String::from_utf8_lossy(&g).into_owned())));
             }
         }
-        let history: BTreeSet<String> = fx.shas(name, c, 100).into_iter().collect();
+        let listed = fx.history(name, c, 100);
+        for h in &listed {
+            let sha = h["sha"].as_str().unwrap();
+            let parents: Vec<String> = h["parent_shas"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+            if repo.commits.get(sha).is_some_and(|m| m.parents != parents) {
+                self.fail(format!("{name} {branch}: {sha}'s parents {parents:?}, the model {:?}", repo.commits[sha].parents));
+            }
+        }
+        let history: BTreeSet<String> = listed.iter().map(|h| h["sha"].as_str().unwrap().to_string()).collect();
         let ancestors = repo.ancestors(c);
         if ancestors.len() <= 100 && history != ancestors {
             self.fail(format!("{name} {branch}: history {history:?}, the model {ancestors:?}"));
@@ -374,8 +384,13 @@ impl Run {
             });
             std::thread::sleep(Duration::from_millis(self.rng.below(25) as u64));
             self.restart(false);
-            let answered = sender.join().unwrap().ok().map(|a| a.status);
+            let answer = sender.join().unwrap().ok();
+            let answered = answer.as_ref().map(|a| a.status);
+            let acked = answer.as_ref().filter(|a| a.status == 201).and_then(|a| committed(&a.json()));
             let head = self.fx().head(&name, &branch);
+            if acked.is_some() && head != acked {
+                self.fail(format!("{what}: acknowledged {acked:?}, the branch at {head:?} after the kill"));
+            }
             self.log.push(format!("{what}, killed mid-write (answered {answered:?}): {head:?}"));
             if head == tip {
                 // it did not land (or landed nothing): nothing to adopt
@@ -450,6 +465,8 @@ impl Run {
         let base = match bases.as_slice() {
             [] => return Ok(("unrelated", None)),
             [b] => b.clone(),
+            // several best bases: the branches diverged
+            _ if strategy == "ff_only" => return Ok(("not_fast_forward", None)),
             _ => return Err(()),
         };
         if base == source {
@@ -495,8 +512,11 @@ impl Run {
         let decision = self.decide(&name, &t, &s, strategy, squash);
         let kind = match decision {
             Err(()) => {
-                // the store's answer, taken: what it made must be a commit
-                // on the target with the source in it
+                // the store's answer, taken: a merge's own (made, or 409
+                // merge_conflict), never a fast-forward of diverged branches
+                let conflict = a.status == 409 && a.json()["conflict_type"] == "merge_conflict";
+                let unchanged = squash && a.status == 412;
+                self.expect(conflict || unchanged || (a.status == 200 && a.json()["result"] != "fast_forward" && a.json()["result"] != "no_op"), &what, &a);
                 if a.status == 200 && a.json()["commit_sha"] != t.as_str() {
                     let new = a.json()["commit_sha"].as_str().unwrap().to_string();
                     let parents = if a.json()["result"] == "fast_forward" { None } else { Some(if squash { vec![t.clone()] } else { vec![t.clone(), s.clone()] }) };
