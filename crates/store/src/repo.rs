@@ -11,7 +11,7 @@ use std::time::Instant;
 use macrofiche_contract::names::{self, Expected};
 use macrofiche_git::fastimport::{Head, Ident};
 use macrofiche_git::linux::plumbing::{unknown_object, EMPTY_TREE};
-use macrofiche_git::parse::{self, mode, Kind, Signature};
+use macrofiche_git::parse::{self, mode, DiffEntry, Kind, Signature};
 use macrofiche_git::{BlobReader, Change, CatFile, GitError, Merged, ObjInfo, Oid, Pool, RefOp, RefRefusal, Repo, Source};
 
 use crate::error::StoreError;
@@ -264,6 +264,18 @@ fn tmp_ref() -> String {
     format!("refs/macrofiche/tmp/{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// A diff against one parent, as the index's rule reads it.
+fn as_parent_diff(diff: Vec<DiffEntry>) -> ParentDiff {
+    let mut d = ParentDiff::default();
+    for e in diff {
+        if e.status == b'D' {
+            d.removed.insert(e.path.clone());
+        }
+        d.changed.insert(e.path);
+    }
+    d
+}
+
 /// A pack whose paths clash with what is there: 400 `path_conflict`.
 fn path_conflict(detail: String) -> StoreError {
     StoreError::invalid("path_conflict", detail)
@@ -511,14 +523,7 @@ impl RepoHandle {
 
     /// A commit's diff against one parent, as the index's rule reads it.
     async fn parent_diff(&self, parent: Oid, c: Oid) -> Result<ParentDiff, StoreError> {
-        let mut d = ParentDiff::default();
-        for e in self.git.diff_tree(Some(parent), c).await? {
-            if e.status == b'D' {
-                d.removed.insert(e.path.clone());
-            }
-            d.changed.insert(e.path);
-        }
-        Ok(d)
+        Ok(as_parent_diff(self.git.diff_tree(Some(parent), c).await?))
     }
 
     /// The record of `c`, whose parents have records.
@@ -713,13 +718,17 @@ impl RepoHandle {
         // a path it does not delete is refused, and nothing moves.
         let first = match parent {
             Some(p) => {
-                let d = self.parent_diff(p, new).await?;
+                let diff = self.git.diff_tree(Some(p), new).await?;
+                // a path that is not UTF-8 is read lossily, so no delete
+                // names it, whatever its lossy name equals
                 let deleted: HashSet<&str> = deletes.iter().map(|f| f.path.as_str()).collect();
-                if let Some(lost) = d.removed.iter().filter(|p| !deleted.contains(p.as_str())).min() {
+                if let Some(lost) = diff.iter().filter(|e| e.status == b'D' && (e.lossy || !deleted.contains(e.path.as_str()))).map(|e| &e.path).min() {
                     self.drop_tmp_ref(&tmp, new).await?;
+                    // its objects are maintenance's to prune, as a 412's are
+                    self.touched();
                     return Err(path_conflict(format!("the pack would remove {lost:?}, which it does not delete: a file and a directory of the same name")));
                 }
-                Some(d)
+                Some(as_parent_diff(diff))
             }
             None => None,
         };

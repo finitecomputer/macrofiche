@@ -363,6 +363,50 @@ async fn a_pack_never_drops_a_path_it_does_not_name() {
     assert!(r.git.fsck().await.unwrap().ok);
 }
 
+/// One of git's plumbing commands on `r`, its input `stdin`; its output.
+async fn git(r: &RepoHandle, args: &[&str], stdin: &[u8]) -> String {
+    let o = r.git.run("plumbing", args, RunOpts { stdin: Some(stdin.to_vec()), ..RunOpts::read() }).await.unwrap();
+    assert!(o.success(), "{args:?}: {}", o.stderr);
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+// Goal: a path that is not UTF-8 (only a push writes one) is never
+// dropped by a pack that deletes its lossy name: the API reads it as
+// `d/\u{fffd}`, so a delete of that name names another path, and the
+// guard compared names, not bytes. And a refused pack's objects are left
+// for maintenance, as a 412's are. Method: `d/\xff` written by git's own
+// plumbing; a pack deleting `d/\u{fffd}` and writing `d`; then the
+// repository's maintenance mark after a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_that_is_not_utf8_is_never_dropped_unnamed() {
+    let (s, root) = store().await;
+    s.create_repo("o", "r", "main", 1).await.unwrap();
+    let r = s.repo("o", "r").await.unwrap();
+    let t0 = 1_790_000_000;
+    let c1 = commit(&r, &root, "main", &[F::Up("keep", b"k")], t0).await;
+    let blob = git(&r, &["hash-object", "-w", "--stdin"], b"raw").await;
+    let keep = r.listing(c1).await.unwrap().entries[0].blob;
+    let sub = {
+        let mut e = format!("100644 blob {blob}\t").into_bytes();
+        e.extend_from_slice(b"\xff\n");
+        git(&r, &["mktree"], &e).await
+    };
+    let entries = format!("100644 blob {keep}\tkeep\n040000 tree {sub}\td\n").into_bytes();
+    let tree = git(&r, &["mktree"], &entries).await;
+    let c2 = git(&r, &["commit-tree", &tree, "-p", &c1.to_string(), "-m", "a raw path"], b"").await;
+    git(&r, &["update-ref", "refs/heads/main", &c2, &c1.to_string()], b"").await;
+    let c2 = Oid::parse(&c2).unwrap();
+    assert_eq!(r.listing(c2).await.unwrap().entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["d/\u{fffd}", "keep"]);
+    assert_eq!(s.maintain(std::time::Duration::ZERO).await.len(), 1);
+    assert_eq!(s.dirty(), 0, "maintained");
+    match try_pack(&r, &root, "main", None, Expected::At(c2.to_string()), &[F::Del("d/\u{fffd}"), F::Up("d", b"a file")], t0 + 1).await {
+        Err(StoreError::Invalid { code: "path_conflict", .. }) => {}
+        other => panic!("d/\\xff dropped by a delete of its lossy name: {:?}", other.map(|o| matches!(o, CommitOutcome::Committed(_)))),
+    }
+    assert_eq!(r.branch("main", false).await.unwrap(), Some(c2), "nothing moved");
+    assert_eq!(s.dirty(), 1, "a refused pack's objects wait for maintenance");
+}
+
 // Goal: last commits are git's through merges, restores and fast-forwards,
 // and across a snapshot boundary (more than SNAPSHOT_EVERY commits).
 // Method: a history of 40 commits on main, a live branch with a rollback
