@@ -264,6 +264,22 @@ fn tmp_ref() -> String {
     format!("refs/macrofiche/tmp/{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// A pack whose paths clash with what is there: 400 `path_conflict`.
+fn path_conflict(detail: String) -> StoreError {
+    StoreError::invalid("path_conflict", detail)
+}
+
+/// Two upserts of one pack where one is a directory of the other (`q` and
+/// `q/r`): git can keep only one. Sorted with `/` below every byte a path
+/// may hold (no path holds NUL), a file's descendants follow it at once,
+/// so one pass over neighbours finds any.
+fn nested_upsert(files: &[PackFile]) -> Option<(&str, &str)> {
+    let mut ups: Vec<&str> = files.iter().filter(|f| matches!(f.change, PackChange::Upsert { .. })).map(|f| f.path.as_str()).collect();
+    let key = |p: &str| p.bytes().map(|b| if b == b'/' { 0 } else { b }).collect::<Vec<u8>>();
+    ups.sort_by_cached_key(|p| key(p));
+    ups.windows(2).find(|w| w[1].len() > w[0].len() && w[1].as_bytes()[w[0].len()] == b'/' && w[1].starts_with(w[0])).map(|w| (w[0], w[1]))
+}
+
 fn idents(author: Option<Ident>, committer: Option<Ident>) -> (Ident, Ident) {
     let a = author.unwrap_or_else(default_ident);
     let c = committer.unwrap_or_else(|| a.clone());
@@ -507,11 +523,21 @@ impl RepoHandle {
 
     /// The record of `c`, whose parents have records.
     async fn compute_record(&self, c: Oid, parents: &[Oid]) -> Result<Record, StoreError> {
+        self.compute_record_with(c, parents, None).await
+    }
+
+    /// The same, with `c`'s diff against its first parent when the caller
+    /// has it already.
+    async fn compute_record_with(&self, c: Oid, parents: &[Oid], first: Option<ParentDiff>) -> Result<Record, StoreError> {
         let Some((&p1, rest)) = parents.split_first() else {
             let all: BTreeMap<String, Oid> = self.git.ls_tree(c).await?.into_iter().map(|t| (t.path, c)).collect();
             return Ok(Record { commit: c, base: None, depth: 0, body: Body::Snapshot(all) });
         };
-        let mut diffs = vec![self.parent_diff(p1, c).await?];
+        let first = match first {
+            Some(d) => d,
+            None => self.parent_diff(p1, c).await?,
+        };
+        let mut diffs = vec![first];
         let mut others = Vec::with_capacity(rest.len());
         for p in rest {
             diffs.push(self.parent_diff(*p, c).await?);
@@ -640,11 +666,19 @@ impl RepoHandle {
             (None, Some(b)) => Some(self.branch(b, meta.base_is_ephemeral).await?.ok_or_else(|| StoreError::not_found("branch_not_found", format!("base_branch not found: {b}")))?),
             (None, None) => None,
         };
+        if let Some((dir, file)) = nested_upsert(files) {
+            return Err(path_conflict(format!("the pack writes {dir:?} and {file:?}: a file and a directory of the same name")));
+        }
         if let Some(p) = parent {
             self.ensure_record(p).await?;
         }
-        let changes: Vec<Change<'_>> = files
+        // Deletes first, whatever order the pack sent: fast-import applies
+        // changes in order, and a delete of a directory after an upsert
+        // inside it would take the upsert with it.
+        let (deletes, upserts): (Vec<&PackFile>, Vec<&PackFile>) = files.iter().partition(|f| matches!(f.change, PackChange::Delete));
+        let changes: Vec<Change<'_>> = deletes
             .iter()
+            .chain(&upserts)
             .map(|f| match &f.change {
                 PackChange::Upsert { mode, spool, len } => Change::Upsert { path: &f.path, mode: *mode, source: Source::File { path: spool, len: *len } },
                 PackChange::Delete => Change::Delete { path: &f.path },
@@ -671,7 +705,25 @@ impl RepoHandle {
             self.touched();
             return Ok((CommitOutcome::Unchanged { tip }, None));
         }
-        let record = self.compute_record(new, parent.as_slice()).await?;
+        // git holds no file and directory of one name, and fast-import
+        // settles a clash by replacing what is there: a file written where
+        // a directory is drops the directory's files, a file written under
+        // a file drops that file, a delete of a directory drops its tree. A
+        // pack changes only the paths it names, so one whose commit removes
+        // a path it does not delete is refused, and nothing moves.
+        let first = match parent {
+            Some(p) => {
+                let d = self.parent_diff(p, new).await?;
+                let deleted: HashSet<&str> = deletes.iter().map(|f| f.path.as_str()).collect();
+                if let Some(lost) = d.removed.iter().filter(|p| !deleted.contains(p.as_str())).min() {
+                    self.drop_tmp_ref(&tmp, new).await?;
+                    return Err(path_conflict(format!("the pack would remove {lost:?}, which it does not delete: a file and a directory of the same name")));
+                }
+                Some(d)
+            }
+            None => None,
+        };
+        let record = self.compute_record_with(new, parent.as_slice(), first).await?;
         self.write_record(&record).await?;
         match self.move_ref(&refname, tip, new, Some(&tmp)).await? {
             Ok(()) => {}

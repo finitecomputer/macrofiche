@@ -10,7 +10,7 @@ use macrofiche_git::jail::Settings;
 use macrofiche_git::{Oid, RunOpts};
 use macrofiche_pack::{FileOp, Metadata, Op};
 use macrofiche_store::repo::{CommitOutcome, CreateOutcome, MergeKind, MergeOutcome, MergeRequest, PackChange, PackFile, RestoreOutcome, Strategy};
-use macrofiche_store::{Deleted, RepoHandle, RepoMeta, Store};
+use macrofiche_store::{Deleted, RepoHandle, RepoMeta, Store, StoreError};
 
 async fn store() -> (Arc<Store>, PathBuf) {
     let root = macrofiche_testkit::scratch("store");
@@ -33,6 +33,11 @@ async fn pack(r: &RepoHandle, root: &Path, branch: &str, expected: Expected, fil
 
 /// A pack whose branch, when absent, is made from `base` (`base_branch`).
 async fn pack_on(r: &RepoHandle, root: &Path, branch: &str, base: Option<&str>, expected: Expected, files: &[F<'_>], t: i64) -> CommitOutcome {
+    try_pack(r, root, branch, base, expected, files, t).await.unwrap()
+}
+
+/// A pack's outcome, or the store's refusal.
+async fn try_pack(r: &RepoHandle, root: &Path, branch: &str, base: Option<&str>, expected: Expected, files: &[F<'_>], t: i64) -> Result<CommitOutcome, StoreError> {
     let spool = root.join(format!("spool-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&spool).unwrap();
     let mut ops = Vec::new();
@@ -54,7 +59,7 @@ async fn pack_on(r: &RepoHandle, root: &Path, branch: &str, base: Option<&str>, 
     }
     let base_branch = base.map(str::to_string);
     let meta = Metadata { target_branch: branch.into(), expected, message: format!("commit at {t}"), author: None, committer: None, files: ops, base_branch, ephemeral: false, base_is_ephemeral: false };
-    r.commit_pack(&meta, &pf, None, None, t).await.unwrap().0
+    r.commit_pack(&meta, &pf, None, None, t).await.map(|(o, _)| o)
 }
 
 async fn commit(r: &RepoHandle, root: &Path, branch: &str, files: &[F<'_>], t: i64) -> Oid {
@@ -295,6 +300,66 @@ async fn a_pack_that_changes_nothing_is_refused() {
     assert!(refused(pack(&r, &root, "main", at(q.new), &[F::Up("g", b"g")], t0 + 11).await, Some(q.new)), "the replay, after a reopen");
     let c4 = commit(&r, &root, "main", &[F::Up("g", b"g2")], t0 + 12).await;
     assert_eq!(r.commit_info(c4).await.unwrap().parents, vec![q.new]);
+    assert!(r.git.fsck().await.unwrap().ok);
+}
+
+// Goal: a commit pack changes exactly the paths it names. git cannot
+// hold a file and a directory of one name, and fast-import resolves a
+// clash by replacing silently: a file written where a directory is drops
+// every file under it, a file under a file drops the file, a delete of a
+// directory drops its whole tree, an upsert listed before a delete of its
+// directory went with that directory, and a file and a file under it in
+// one pack kept only one. Each answered 201 as though the pack had landed
+// as sent. Now a pack that would remove a path it does not delete is
+// refused (400 `path_conflict`, nothing written, nothing moved), deletes
+// apply before upserts whatever the order sent, and a pack that replaces
+// a file with a directory (or back) by deleting what is there lands.
+// Method: each clash on a branch holding `posts/1`, `posts/2` and
+// `keep`; then each replacement done right; listings and fsck.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_never_drops_a_path_it_does_not_name() {
+    let (s, root) = store().await;
+    s.create_repo("o", "r", "main", 1).await.unwrap();
+    let r = s.repo("o", "r").await.unwrap();
+    let t0 = 1_790_000_000;
+    let c1 = commit(&r, &root, "main", &[F::Up("posts/1", b"one"), F::Up("posts/2", b"two"), F::Up("keep", b"k")], t0).await;
+    let at = |c: Oid| Expected::At(c.to_string());
+    let paths = |c: Oid| {
+        let r = &r;
+        async move { r.listing(c).await.unwrap().entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>() }
+    };
+    for (files, why) in [
+        (vec![F::Up("posts", b"a file")], "a file over a directory"),
+        (vec![F::Up("keep/x", b"x")], "a directory over a file"),
+        (vec![F::Del("posts")], "a delete of a directory"),
+        (vec![F::Up("posts", b"a file"), F::Del("posts/1")], "a file over a directory, part of it deleted"),
+    ] {
+        match try_pack(&r, &root, "main", None, at(c1), &files, t0 + 1).await {
+            Err(StoreError::Invalid { code: "path_conflict", detail }) => assert!(detail.contains("posts") || detail.contains("keep"), "{why}: {detail}"),
+            Err(e) => panic!("{why}: {e}"),
+            Ok(_) => panic!("{why}: taken"),
+        }
+        assert_eq!(r.branch("main", false).await.unwrap(), Some(c1), "{why}: nothing moved");
+    }
+    assert_eq!(paths(c1).await, ["keep", "posts/1", "posts/2"]);
+    // a delete under a file is of nothing: the file stays
+    assert!(matches!(pack(&r, &root, "main", at(c1), &[F::Del("keep/x")], t0 + 2).await, CommitOutcome::Unchanged { .. }));
+    // a file and a file under it in one pack: refused before anything runs
+    // (the pack's own check, so through the store it is the same refusal)
+    match try_pack(&r, &root, "main", None, at(c1), &[F::Up("q", b"q"), F::Up("q/r", b"r")], t0 + 2).await {
+        Err(StoreError::Invalid { code: "path_conflict", .. }) => {}
+        other => panic!("q and q/r: {:?}", other.map(|_| ())),
+    }
+    assert_eq!(r.branch("main", false).await.unwrap(), Some(c1));
+    // done right, each replacement lands, whatever order the pack lists
+    // its changes in: a directory replaced by a file, a file by a directory
+    let CommitOutcome::Committed(c2) = pack(&r, &root, "main", at(c1), &[F::Up("posts", b"now a file"), F::Del("posts/1"), F::Del("posts/2")], t0 + 3).await else { panic!("posts/ replaced by posts") };
+    assert_eq!(paths(c2.new).await, ["keep", "posts"]);
+    let CommitOutcome::Committed(c3) = pack(&r, &root, "main", at(c2.new), &[F::Up("keep/x", b"x"), F::Del("keep"), F::Up("posts/3", b"three"), F::Del("posts")], t0 + 4).await else { panic!("keep replaced by keep/") };
+    assert_eq!(paths(c3.new).await, ["keep/x", "posts/3"], "the upserts listed first landed");
+    agrees_with_git(&r, c3.new).await;
+    let refs = r.git.run("for-each-ref", &["for-each-ref", "refs/macrofiche/"], RunOpts::read()).await.unwrap();
+    assert!(refs.stdout.is_empty(), "a refusal leaves no temporary ref: {}", String::from_utf8_lossy(&refs.stdout));
     assert!(r.git.fsck().await.unwrap().ok);
 }
 
